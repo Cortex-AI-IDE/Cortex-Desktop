@@ -332,6 +332,16 @@ def _split_checkpoint(text: str):
                   "badge": "CKPT", "size_text": f"{lines} lines"}
 
 
+def _open_fence_line(buf: str) -> str:
+    """The opening line of a ``` fence still open at the end of ``buf``, or ''."""
+    opener = ""
+    for ln in buf.split('\n'):
+        stripped = ln.lstrip()
+        if stripped.startswith('```'):
+            opener = "" if opener else stripped.rstrip()
+    return opener
+
+
 def _closed_fence_end(buf: str) -> int:
     """Offset just past the newline of the LAST line that closes a ``` fence,
     or -1. Unlike the seal fallback, text after the fence is not required:
@@ -10122,6 +10132,7 @@ class ChatPanel(QWidget):
         self.input_area.input.setFocus()
 
     def begin_assistant_turn(self):
+        self._carry_fence = ""
         # Re-assert running state at each assistant turn: turn_done fires per
         # turn (and on recoverable errors), so it could flip the button back to
         # Send mid-run with no way to stop. Binding to turn start self-heals.
@@ -10191,7 +10202,17 @@ class ChatPanel(QWidget):
                         self._open_block._fit()
                     except RuntimeError:
                         _swallow("size the prose block before a kind switch")
-                self._prose_blocks.append((self._open_block, self._prose_buf))
+                buf = self._prose_buf
+                # A tool card or thought that lands inside a code block cuts the fence
+                # in two: close it here and reopen it in the next prose block, so the
+                # code after the card stays code and later fences do not flip.
+                opener = _open_fence_line(buf)
+                if opener:
+                    # the blank line marks a clean boundary, so the turn-end
+                    # coalescer keeps this block apart from the next one
+                    buf = buf.rstrip('\n') + '\n```\n\n'
+                    self._carry_fence = opener
+                self._prose_blocks.append((self._open_block, buf))
                 self._prose_buf = ""
             # Before switching away from prose, stop and remove the streaming cursor
             self._stop_cursor()
@@ -10227,6 +10248,9 @@ class ChatPanel(QWidget):
                     except RuntimeError:
                         _swallow("pin the text width of a new streaming block")
                 self._prose_buf = ""
+                if getattr(self, '_carry_fence', ''):
+                    self._prose_buf = self._carry_fence + '\n'
+                    self._carry_fence = ""
                 # A fresh block: no rendered content for the reveal to write
                 # after (the anchor belonged to the block just left).
                 self._post_render_pos = None

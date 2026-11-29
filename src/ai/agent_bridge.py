@@ -40,6 +40,7 @@ if _AGENT_SRC not in sys.path:
 from src.utils.logger import get_logger  
 from src.ai.streaming import get_streaming_emitter
 from src.ai.stream_offload import aiter_offloaded
+from src.ai.text_tool_call import TextToolCallFilter, parse_text_tool_call
 from src.ai.tool_args import prepare_tool_args
 from src.ai.agent_safety import (
     AgentSafetyGuard,
@@ -2321,7 +2322,9 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "Write",
-            "description": "Create a new file or overwrite an existing one.",
+            "description": "Create a new file or overwrite an existing one. Never put raw control "
+                           "characters (NUL, ESC and the like) in content: write them as escapes "
+                           "in the file's own language, e.g. \\x1b or String.fromCharCode(27).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -6359,6 +6362,8 @@ Required behavior:
                     _streaming_last_size: Dict[int, int] = {}
                     turn_text = ""
                     turn_reasoning = ""
+                    # tool calls the model wrote into its text instead of tool_calls
+                    _text_calls = TextToolCallFilter()
                     _thought_started = False
                     _explore_started = False
                     # Thinking loop detection: Claude/Anthropic bounds thinking by token budget, not
@@ -6915,6 +6920,9 @@ Required behavior:
                                 else:
                                     # Normal text chunk (not tool call, not reasoning)
                                     _has_received_content_or_tools = True  # stop thinking timeout
+                                    chunk = _text_calls.feed(chunk)
+                                    if not chunk:
+                                        continue
                                     # Emit thoughtEnd via response_chunk when response text starts flowing
                                     if _thought_started:
                                         _thought_started = False
@@ -7162,8 +7170,30 @@ Required behavior:
                 if _provider_stopped:
                     break
 
+                _tail = _text_calls.flush()
+                if _tail:
+                    turn_text += _tail
+                    full_response += _tail
+                    self._safe_emit(self.response_chunk, _tail)
+                if _text_calls.captured or _text_calls.incomplete:
+                    log.warning(
+                        f"[BRIDGE] Held back {len(_text_calls.captured)} complete and "
+                        f"{len(_text_calls.incomplete)} cut-off tool call(s) the model wrote as text")
+
                 # Assemble pending tool calls from direct provider response
                 # (Skip if proxy already added tool calls)
+                if not pending and not tool_acc:
+                    for _markup in _text_calls.captured:
+                        _parsed = parse_text_tool_call(_markup)
+                        if _parsed is None:
+                            continue
+                        _name, _args = _parsed
+                        log.info(f"[BRIDGE] Running {_name} from a tool call written as text")
+                        pending.append({
+                            "index": len(pending),
+                            "id": str(_uuid.uuid4()),
+                            "function": {"name": _name, "arguments": json.dumps(_args)},
+                        })
                 if not pending:
                     for idx in sorted(tool_acc):
                         tc = tool_acc[idx]
@@ -16665,8 +16695,10 @@ def clean_latex_output(text: str) -> str:
     
     text = re.sub(latex_pattern, wrap_latex, text)
     
-    for key, value in protected_blocks.items():
-        text = text.replace(key, value)
+    # Newest first: a later block (a code span) can hold an earlier key (a $...$
+    # inside it); restoring oldest first left "<<<PROTECTED_0>>>" in the text.
+    for key in reversed(list(protected_blocks)):
+        text = text.replace(key, protected_blocks[key])
     
     text = re.sub(r'\n\n\n+', '\n\n', text)
     return text.strip()
