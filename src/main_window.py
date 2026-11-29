@@ -2859,6 +2859,9 @@ class CortexMainWindow(QMainWindow):
         self._webview_panel.file_save_requested.connect(self._on_webview_save_requested)
         self._webview_panel.file_closed.connect(self._on_webview_file_closed)
         self._webview_panel.cursor_position_changed.connect(self._update_status_cursor)
+        # Welcome screen (no file open): its buttons and its recent-projects list
+        self._webview_panel.welcome_action.connect(self._on_welcome_action)
+        self._webview_panel.welcome_data_provider = self._welcome_data
         # Legacy editor tab changes (welcome/PDF/image)
         self._editor_tabs.currentChanged.connect(self._on_tab_changed)
         
@@ -3151,7 +3154,10 @@ class CortexMainWindow(QMainWindow):
         )
         if not folder:
             return
+        self._switch_to_project(folder)
 
+    def _switch_to_project(self, folder: str):
+        """Make ``folder`` the active project with a clean slate (tabs, chat, git)."""
         log.info(f"[OpenFolder] Switching to project: {folder}")
     
         # ── 1. Close ALL open editor files (both webview AND legacy tabs) ──
@@ -3197,6 +3203,42 @@ class CortexMainWindow(QMainWindow):
                 log.warning(f"[OpenFolder] Chat project info failed: {e}")
     
         log.info(f"[OpenFolder] \u2713 Project reset complete \u2014 ready at: {folder}")
+
+    def _welcome_data(self) -> dict:
+        """What the welcome screen lists: recent projects that still exist."""
+        current = str(self._project_manager.root) if self._project_manager.root else ""
+        home = str(Path.home())
+        recent = []
+        for path in self._settings.get('recent_projects', default=[]) or []:
+            if isinstance(path, str) and os.path.isdir(path):
+                where = str(Path(path).parent)
+                if where == home or where.startswith(home + os.sep):
+                    where = "~" + where[len(home):]
+                recent.append({"name": Path(path).name, "path": path, "where": where,
+                               "current": os.path.normpath(path) == os.path.normpath(current)})
+        return {"recent": recent[:8], "project": current}
+
+    def _on_welcome_action(self, action: str, arg: str):
+        """A welcome screen button: the same actions as the menus."""
+        if action == "open_folder":
+            self._open_folder_dialog()
+        elif action == "open_file":
+            self._open_file_dialog()
+        elif action == "open_recent":
+            # Only a path from the recent list, never an arbitrary one from the page
+            recent = self._settings.get('recent_projects', default=[]) or []
+            if arg in recent and os.path.isdir(arg):
+                self._switch_to_project(arg)
+        elif action == "new_chat":
+            self._on_new_chat()
+        elif action == "ask_ai":
+            self._focus_ai_chat()
+        elif action == "new_terminal":
+            self._new_terminal(show_panel=True)
+        elif action == "settings":
+            self._show_memory_manager()
+        else:
+            log.warning(f"[Welcome] unknown action {action!r}")
 
     def _open_folder_programmatic(self, folder: str):
         """Open a folder as the active project (no dialog, usable from argv/drag-drop)."""

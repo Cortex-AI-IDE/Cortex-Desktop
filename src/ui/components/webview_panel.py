@@ -116,6 +116,7 @@ class _EditorBridge(QObject):
     file_closed = pyqtSignal(str)                 # file_path
     cursor_changed = pyqtSignal(str, int, int)    # file_path, line, column
     editor_ready = pyqtSignal()
+    welcome_action = pyqtSignal(str, str)         # action, argument (welcome screen)
 
 
     def __init__(self, webview_panel: 'WebviewPanel' = None):
@@ -152,6 +153,22 @@ class _EditorBridge(QObject):
     @pyqtSlot()
     def onEditorReady(self):
         self.editor_ready.emit()
+
+    @pyqtSlot(str, str)
+    def welcomeAction(self, action: str, arg: str):
+        """A button on the welcome screen (no file open) was clicked."""
+        self.welcome_action.emit(action, arg)
+
+    @pyqtSlot(result=str)
+    def welcomeData(self) -> str:
+        """Recent projects and the open project, as JSON, for the welcome screen."""
+        import json
+        provider = getattr(self._panel, "welcome_data_provider", None) if self._panel else None
+        try:
+            return json.dumps(provider() if callable(provider) else {})
+        except Exception as e:
+            log.warning(f"[WebviewPanel] welcomeData failed: {e}")
+            return "{}"
 
     @pyqtSlot(str)
     def openExternalUrl(self, url: str):
@@ -219,7 +236,13 @@ class WebviewPanel(QWidget):
     file_content_changed = pyqtSignal(str, str)     # file_path, new_content
     file_save_requested = pyqtSignal(str, str)       # file_path, content (Ctrl+S from Monaco)
     file_closed = pyqtSignal(str)                    # file_path
+    welcome_action = pyqtSignal(str, str)            # action, argument (welcome screen)
     cursor_position_changed = pyqtSignal(int, int)   # line, column
+
+    # Set by the main window: returns {"recent": [...], "project": path} for the
+    # welcome screen. A class default, because the bridge is built lazily and
+    # must not reset a provider assigned before it.
+    welcome_data_provider = None
     active_file_changed = pyqtSignal(str)            # file_path (or empty)
     editor_ready = pyqtSignal()
 
@@ -339,6 +362,7 @@ class WebviewPanel(QWidget):
         self._bridge.file_closed.connect(self._on_js_file_closed)
         self._bridge.cursor_changed.connect(self._on_js_cursor_changed)
         self._bridge.editor_ready.connect(self._on_editor_ready)
+        self._bridge.welcome_action.connect(self.welcome_action)
         self._channel.registerObject("bridge", self._bridge)
         self._page.setWebChannel(self._channel)
 
