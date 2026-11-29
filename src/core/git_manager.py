@@ -105,7 +105,10 @@ class GitManager(QObject):
                 self._repo_path = str(current)
                 return True
             current = current.parent
-            
+
+        # Not a repository: forget the previous project's, or git keeps
+        # answering for it after the switch.
+        self._repo_path = None
         return False
         
     def _run_git(self, args: List[str], timeout: int = 30) -> Tuple[bool, str, str]:

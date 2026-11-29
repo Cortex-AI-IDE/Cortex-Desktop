@@ -241,6 +241,112 @@ class _WatchDirScanRunner(QRunnable):
         self._signaller.dirs_ready.emit(dirs, self._generation)
 
 
+def _list_directory(dir_path: str) -> str:
+    """List directory contents for the file tree. Returns JSON array.
+
+    PERFORMANCE: Hides specific large generated files that would freeze
+    the editor (e.g. .cortex/semantic_index/index.json at 30MB+).
+    """
+    # Files to hide from the file tree, large generated/internal files
+    # that would freeze the editor if opened.
+    _HIDDEN_FILES = {
+        'index.json',           # semantic index (30MB+ embeddings)
+        'memory.json',          # agent memory state
+        'memory_index.json',    # memory index
+    }
+    # Directories to hide from the file tree, internal agent data.
+    # .git is shown (it used to be hidden here): search and the file
+    # watcher still skip it, so listing it costs nothing extra.
+    _HIDDEN_DIRS = {
+        'memory',   # .cortex/memory, internal agent memory data
+    }
+    try:
+        entries = []
+        path = Path(dir_path)
+        if not path.exists() or not path.is_dir():
+            log.warning(f"listDirectory: path not found or not a dir: {dir_path}")
+            return json.dumps([])
+
+        # Per-item fault tolerance: one OneDrive reparse point ("frames", untrusted
+        # mount) threw in the sort key's is_dir(), killing the WHOLE listing (WinError
+        # 448, log 12:42) and leaving an empty tree for minutes. One poisoned entry
+        # must cost one entry, never the tree.
+        raw = []
+        for item in path.iterdir():
+            try:
+                is_dir = item.is_dir()
+                is_file = item.is_file()
+            except OSError as _item_err:
+                log.warning(f"listDirectory: skipping unreadable entry "
+                            f"{item.name!r}: {_item_err}")
+                continue
+            raw.append((item, is_dir, is_file))
+        raw.sort(key=lambda t: (not t[1], t[0].name.lower()))
+
+        for item, is_dir, is_file in raw:
+            # Skip hidden directories
+            if item.name in _HIDDEN_DIRS:
+                continue
+
+            # Hide specific large generated files
+            if is_file and item.name in _HIDDEN_FILES:
+                continue
+
+            try:
+                _st = item.stat()
+                _size = _st.st_size if is_file else 0
+                _mtime = _st.st_mtime
+            except OSError:
+                _size, _mtime = 0, 0.0   # cloud placeholder, show anyway
+
+            entry = {
+                'name': item.name,
+                'path': str(item),
+                'isDir': is_dir,
+                'size': _size,
+                'modTime': _mtime
+            }
+            if is_dir:
+                try:
+                    child_count = sum(1 for _ in item.iterdir())
+                except (PermissionError, OSError):
+                    child_count = 0
+                entry['childCount'] = child_count
+            entries.append(entry)
+
+        return json.dumps(entries)
+    except Exception as e:
+        log.error(f"listDirectory error: {e}")
+        return json.dumps([])
+
+
+class _DirListSignaller(QObject):
+    """Carries a folder listing from the pool thread back to the GUI thread."""
+    listed = pyqtSignal(str, str, str, int)   # (kind, dir_path, entries_json, generation)
+
+
+class _DirListRunner(QRunnable):
+    """List one folder for the Explorer on a pool thread.
+
+    Each subfolder is opened to count its items, so on a slow or busy disk
+    (a USB hard drive while the file watcher and indexer scan it) one listing
+    took several seconds and froze the window when it ran on the GUI thread.
+    """
+
+    def __init__(self, kind: str, dir_path: str, generation: int,
+                 signaller: "_DirListSignaller"):
+        super().__init__()
+        self.setAutoDelete(True)
+        self._kind = kind
+        self._dir_path = dir_path
+        self._generation = generation
+        self._signaller = signaller
+
+    def run(self):  # runs on the pool thread
+        self._signaller.listed.emit(self._kind, self._dir_path,
+                                    _list_directory(self._dir_path), self._generation)
+
+
 class SidebarBridge(QObject):
     """
     Bridge between sidebar.html (JavaScript) and Python backend.
@@ -703,113 +809,68 @@ class SidebarBridge(QObject):
 
     @pyqtSlot(str, result=str)
     def listDirectory(self, dir_path: str) -> str:
-        """List directory contents for the file tree. Returns JSON array.
-
-        PERFORMANCE: Hides specific large generated files that would freeze
-        the editor (e.g. .cortex/semantic_index/index.json at 30MB+).
-        """
-        # Files to hide from the file tree, large generated/internal files
-        # that would freeze the editor if opened.
-        _HIDDEN_FILES = {
-            'index.json',           # semantic index (30MB+ embeddings)
-            'memory.json',          # agent memory state
-            'memory_index.json',    # memory index
-        }
-        # Directories to hide from the file tree, internal agent data.
-        # .git is shown (it used to be hidden here): search and the file
-        # watcher still skip it, so listing it costs nothing extra.
-        _HIDDEN_DIRS = {
-            'memory',   # .cortex/memory, internal agent memory data
-        }
-        try:
-            entries = []
-            path = Path(dir_path)
-            if not path.exists() or not path.is_dir():
-                log.warning(f"listDirectory: path not found or not a dir: {dir_path}")
-                return json.dumps([])
-
-            # Per-item fault tolerance: one OneDrive reparse point ("frames", untrusted
-            # mount) threw in the sort key's is_dir(), killing the WHOLE listing (WinError
-            # 448, log 12:42) and leaving an empty tree for minutes. One poisoned entry
-            # must cost one entry, never the tree.
-            raw = []
-            for item in path.iterdir():
-                try:
-                    is_dir = item.is_dir()
-                    is_file = item.is_file()
-                except OSError as _item_err:
-                    log.warning(f"listDirectory: skipping unreadable entry "
-                                f"{item.name!r}: {_item_err}")
-                    continue
-                raw.append((item, is_dir, is_file))
-            raw.sort(key=lambda t: (not t[1], t[0].name.lower()))
-
-            for item, is_dir, is_file in raw:
-                # Skip hidden directories
-                if item.name in _HIDDEN_DIRS:
-                    continue
-
-                # Hide specific large generated files
-                if is_file and item.name in _HIDDEN_FILES:
-                    continue
-
-                try:
-                    _st = item.stat()
-                    _size = _st.st_size if is_file else 0
-                    _mtime = _st.st_mtime
-                except OSError:
-                    _size, _mtime = 0, 0.0   # cloud placeholder, show anyway
-
-                entry = {
-                    'name': item.name,
-                    'path': str(item),
-                    'isDir': is_dir,
-                    'size': _size,
-                    'modTime': _mtime
-                }
-                if is_dir:
-                    try:
-                        child_count = sum(1 for _ in item.iterdir())
-                    except (PermissionError, OSError):
-                        child_count = 0
-                    entry['childCount'] = child_count
-                entries.append(entry)
-
-            return json.dumps(entries)
-        except Exception as e:
-            log.error(f"listDirectory error: {e}")
-            return json.dumps([])
+        """List directory contents for the file tree. Returns JSON array."""
+        return _list_directory(dir_path)
 
     @pyqtSlot(str)
     def loadDirectoryTree(self, dir_path: str):
-        """Load directory contents and push to JS via _call_js."""
+        """List a folder off the GUI thread and push it to JS as the tree root.
+
+        A request for the folder already being listed does not start a second
+        listing; the one in flight lists again when it lands, so the page still
+        gets the newest contents.
+        """
         import traceback as _tb
         caller = _tb.extract_stack(limit=3)[-2]
         log.info(f"[SidebarBridge] loadDirectoryTree: {dir_path} (called from {caller.filename}:{caller.lineno} {caller.name})")
-        try:
-            entries_json = self.listDirectory(dir_path)
-            entries = json.loads(entries_json)
-            log.info(f"[SidebarBridge] loadDirectoryTree: {len(entries)} entries")
-            # CRITICAL: Pass rootDir so JS can set rootPath, without this,
-            # rootPath stays '' and all toolbar buttons silently fail.
-            self._call_js(f'SidebarBridge.onDirectoryTree({json.dumps(entries)}, {json.dumps(dir_path)})')
-        except Exception as e:
-            log.error(f"loadDirectoryTree error: {e}")
-            self._call_js(f'SidebarBridge.onDirectoryTree({json.dumps([])}, {json.dumps(dir_path)})')
+        self._tree_gen = getattr(self, '_tree_gen', 0) + 1
+        self._tree_want = dir_path
+        if getattr(self, '_tree_busy', None) == dir_path:
+            return
+        self._tree_busy = dir_path
+        self._start_dir_list('tree', dir_path, self._tree_gen)
 
     @pyqtSlot(str)
     def loadSubDirectory(self, dir_path: str):
         """Load a sub-directory's children and push to JS for lazy-load on folder expand.
         Results pushed via _call_js → SidebarBridge.onLazyDirectoryTree."""
         log.info(f"[SidebarBridge] loadSubDirectory: {dir_path}")
+        self._start_dir_list('sub', dir_path, 0)
+
+    def _start_dir_list(self, kind: str, dir_path: str, generation: int) -> None:
+        signaller = getattr(self, '_list_signaller', None)
+        if signaller is None:
+            signaller = _DirListSignaller(self)
+            signaller.listed.connect(self._on_dir_listed)
+            self._list_signaller = signaller
+        QThreadPool.globalInstance().start(
+            _DirListRunner(kind, dir_path, generation, signaller))
+
+    def _on_dir_listed(self, kind: str, dir_path: str, entries_json: str,
+                       generation: int) -> None:
+        """A listing landed (GUI thread): push it unless something newer replaced it."""
         try:
-            entries_json = self.listDirectory(dir_path)
             entries = json.loads(entries_json)
-            log.info(f"[SidebarBridge] loadSubDirectory: {len(entries)} entries")
-            self._call_js(f'SidebarBridge.onLazyDirectoryTree({json.dumps(dir_path)},{json.dumps(entries)})')
-        except Exception as e:
-            log.error(f"loadSubDirectory error: {e}")
-            self._call_js(f'SidebarBridge.onLazyDirectoryTree({json.dumps(dir_path)},{json.dumps([])})')
+        except ValueError:
+            entries = []
+        if kind == 'tree':
+            if self._tree_busy == dir_path:
+                self._tree_busy = None
+            if generation != self._tree_gen:
+                if self._tree_want == dir_path and self._tree_busy is None:
+                    self._tree_busy = dir_path
+                    self._start_dir_list('tree', dir_path, self._tree_gen)
+                return
+            log.info(f"[SidebarBridge] loadDirectoryTree: {len(entries)} entries")
+            # CRITICAL: Pass rootDir so JS can set rootPath, without this,
+            # rootPath stays '' and all toolbar buttons silently fail.
+            self._call_js(f'SidebarBridge.onDirectoryTree({json.dumps(entries)}, {json.dumps(dir_path)})')
+            return
+        root = self._project_path
+        if root and not os.path.normpath(dir_path).startswith(os.path.normpath(root)):
+            return   # a folder of the project that was open before a switch
+        log.info(f"[SidebarBridge] loadSubDirectory: {len(entries)} entries")
+        self._call_js(f'SidebarBridge.onLazyDirectoryTree({json.dumps(dir_path)},{json.dumps(entries)})')
 
     @pyqtSlot(str, result=bool)
     def openFile(self, file_path: str) -> bool:
@@ -1499,6 +1560,11 @@ class SidebarBridge(QObject):
 
     def _on_git_status_ready(self, data_json: str):
         """Called on main thread when background git status completes."""
+        worker = self.sender()
+        if worker is not None and getattr(worker, '_project_path', None) != self._project_path:
+            # Started before a project switch: it describes the old project.
+            self._git_refresh_pending = True
+            return
         try:
             self._call_js(f'updateGitFiles({data_json})')
         except Exception as e:

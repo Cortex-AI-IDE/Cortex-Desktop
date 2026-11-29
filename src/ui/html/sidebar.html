@@ -4334,7 +4334,17 @@ function updateGitFiles(jsonData) {
     var untrackedCountEl = document.getElementById('gitUntrackedCount');
     var stagedCountEl = document.getElementById('gitStagedCount');
 
+    // Rendering rows empties #gitChanges, which takes the empty message out of
+    // the page, so keep hold of it: getElementById cannot find it after that.
+    if (emptyMsg) window.__gitEmptyMsg = emptyMsg;
+    else emptyMsg = window.__gitEmptyMsg || null;
+
     if (data.error) {
+      // Not a repository (or git failed): the previous project's rows must go.
+      if (changesEl) {
+        changesEl.innerHTML = '';
+        if (emptyMsg) changesEl.appendChild(emptyMsg);
+      }
       if (emptyMsg) { emptyMsg.style.display = 'flex'; emptyMsg.querySelector('div').textContent = data.error; }
       if (infoBar) infoBar.style.display = 'none';
       if (countEl) countEl.textContent = '';

@@ -11,6 +11,7 @@ import sys
 import time
 import platform
 import re
+import threading
 import uuid as _uuid
 from pathlib import Path
 from typing import Any, Optional, cast
@@ -726,6 +727,8 @@ class CortexMainWindow(QMainWindow):
     _update_notice_ready = pyqtSignal(object, bool)
     # CHANGES git baselines warmed on a worker thread (_refresh_changes_background)
     _changes_prefetched = pyqtSignal()
+    # The welcome screen's recent folders were checked on a worker thread
+    _welcome_paths_checked = pyqtSignal()
     # Telegram prompt from the monitor's poller to the GUI thread: like
     # _update_notice_ready, a signal is the only hop Qt queues, and a chat_panel slot
     # must never run on a network thread.
@@ -2862,6 +2865,7 @@ class CortexMainWindow(QMainWindow):
         # Welcome screen (no file open): its buttons and its recent-projects list
         self._webview_panel.welcome_action.connect(self._on_welcome_action)
         self._webview_panel.welcome_data_provider = self._welcome_data
+        self._welcome_paths_checked.connect(self._refresh_welcome)
         # Legacy editor tab changes (welcome/PDF/image)
         self._editor_tabs.currentChanged.connect(self._on_tab_changed)
         
@@ -3156,8 +3160,51 @@ class CortexMainWindow(QMainWindow):
             return
         self._switch_to_project(folder)
 
-    def _switch_to_project(self, folder: str):
+    def _agent_busy(self) -> bool:
+        return bool(getattr(getattr(self, '_ai_agent', None), '_agentic_turn_active', False))
+
+    def _confirm_switch_while_agent_runs(self, folder: str) -> bool:
+        """True when a project switch may go ahead now.
+
+        While the agent works, ask first. "Stop and switch" stops it and
+        switches once it has stopped, so the reset never runs under a live turn.
+        """
+        if not self._agent_busy():
+            return True
+        current = getattr(self._project_manager, 'root', None)
+        current_name = Path(str(current)).name if current else "this project"
+        box = QMessageBox(self)
+        box.setWindowTitle("The AI is still working")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"The AI is still working in {current_name}.")
+        box.setInformativeText(
+            f"Switching to {Path(folder).name} stops it. What it already changed "
+            "stays; the rest of the task is cancelled.")
+        stop = box.addButton("Stop and switch", QMessageBox.ButtonRole.DestructiveRole)
+        keep = box.addButton("Keep working", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(keep)
+        box.exec()
+        if box.clickedButton() is not stop:
+            log.info(f"[OpenFolder] Switch to {folder} cancelled: the AI is still working")
+            return False
+        log.info(f"[OpenFolder] Stopping the AI before switching to {folder}")
+        try:
+            self._ai_agent.stop()
+        except Exception as e:
+            log.warning(f"[OpenFolder] could not stop the AI: {e}")
+        self._switch_when_agent_idle(folder, 0)
+        return False
+
+    def _switch_when_agent_idle(self, folder: str, waited_ms: int):
+        if self._agent_busy() and waited_ms < 5000:
+            QTimer.singleShot(100, lambda: self._switch_when_agent_idle(folder, waited_ms + 100))
+            return
+        self._switch_to_project(folder, confirmed=True)
+
+    def _switch_to_project(self, folder: str, confirmed: bool = False):
         """Make ``folder`` the active project with a clean slate (tabs, chat, git)."""
+        if not confirmed and not self._confirm_switch_while_agent_runs(folder):
+            return
         log.info(f"[OpenFolder] Switching to project: {folder}")
     
         # ── 1. Close ALL open editor files (both webview AND legacy tabs) ──
@@ -3205,18 +3252,51 @@ class CortexMainWindow(QMainWindow):
         log.info(f"[OpenFolder] \u2713 Project reset complete \u2014 ready at: {folder}")
 
     def _welcome_data(self) -> dict:
-        """What the welcome screen lists: recent projects that still exist."""
+        """What the welcome screen lists: recent projects that still exist.
+
+        Called from the page on the GUI thread, so it reads no disk. Which
+        folders are gone is checked on a worker, and the list redraws if that
+        changes it.
+        """
         current = str(self._project_manager.root) if self._project_manager.root else ""
         home = str(Path.home())
         recent = []
-        for path in self._settings.get('recent_projects', default=[]) or []:
-            if isinstance(path, str) and os.path.isdir(path):
+        paths = [p for p in self._settings.get('recent_projects', default=[]) or []
+                 if isinstance(p, str)]
+        self._check_welcome_paths(paths)
+        gone = getattr(self, "_welcome_gone", set())
+        for path in paths:
+            if path not in gone:
                 where = str(Path(path).parent)
                 if where == home or where.startswith(home + os.sep):
                     where = "~" + where[len(home):]
                 recent.append({"name": Path(path).name, "path": path, "where": where,
                                "current": os.path.normpath(path) == os.path.normpath(current)})
         return {"recent": recent[:8], "project": current}
+
+    def _check_welcome_paths(self, paths: list):
+        """Find which recent folders are gone, off the GUI thread."""
+        if getattr(self, "_welcome_checking", False):
+            return
+        self._welcome_checking = True
+
+        def _work():
+            try:
+                gone = {p for p in paths if not os.path.isdir(p)}
+            finally:
+                self._welcome_checking = False
+            if gone != getattr(self, "_welcome_gone", set()):
+                self._welcome_gone = gone
+                self._welcome_paths_checked.emit()
+
+        threading.Thread(target=_work, daemon=True, name="welcome-paths").start()
+
+    def _refresh_welcome(self):
+        try:
+            self._webview_panel._safe_run_js(
+                "if (window.cortexWelcome) window.cortexWelcome.refresh();")
+        except Exception as e:
+            log.debug(f"[Welcome] refresh skipped: {e}")
 
     def _on_welcome_action(self, action: str, arg: str):
         """A welcome screen button: the same actions as the menus."""
@@ -5062,11 +5142,14 @@ class CortexMainWindow(QMainWindow):
 
         changes = []
         pruned = []
+        quick = getattr(self, "_changes_quick_draw", False)
         for normkey, (key, original, modified) in by_norm.items():
             # A file gone from disk must not keep showing the AI copy (_read_worktree_content
             # falls back to it). 2026-09-11: 12 kingchef scripts, deleted and committed, stayed
-            # listed as "A +N" through refreshes.
-            if not os.path.exists(key) and not self._has_deferred_edit(key):
+            # listed as "A +N" through refreshes. Not on the quick draw at project open: a
+            # stat per row on a slow disk froze the switch, and the prefetch worker's redraw
+            # catches deletions a moment later.
+            if not quick and not os.path.exists(key) and not self._has_deferred_edit(key):
                 head = self._git_baseline_content(key)
                 if head:
                     # Still in git HEAD, so this is a real, uncommitted deletion.
@@ -5081,7 +5164,7 @@ class CortexMainWindow(QMainWindow):
                     # Never committed, or its deletion already is: nothing to show.
                     pruned.append(key)
                 continue
-            if getattr(self, "_changes_quick_draw", False):
+            if quick:
                 # Project open: names now, counts after the prefetch worker
                 # (see _refresh_changes_background). No keys = no counts drawn.
                 changes.append({
@@ -8337,10 +8420,13 @@ class CortexMainWindow(QMainWindow):
             editor.setZoom(0)
 
     def _focus_ai_chat(self):
-        """Focus AI Chat input (Ctrl+Shift+A)."""
-        self._ai_chat.focus_input()
-        self._ai_chat.raise_()
-        self._ai_chat.activateWindow()
+        """Focus AI Chat input (Ctrl+Shift+A), opening the chat panel if hidden."""
+        if getattr(self, '_chat_panel_hidden', False):
+            self._toggle_ai_chat_panel(True)
+        self.activateWindow()
+        # Deferred: from the welcome screen the click is still being handled by
+        # the editor's web view, which takes the focus back if this runs now.
+        QTimer.singleShot(50, lambda: self._ai_chat.focus_input(flash=True))
 
     def _command_palette(self):
         """Show Command Palette (Ctrl+Shift+P) - REMOVED in AI-first mode."""
@@ -9542,6 +9628,9 @@ class CortexMainWindow(QMainWindow):
     
     def _on_project_opened(self, folder_path: str):
         log.info(f"Project opened: {folder_path}")
+        # The welcome screen names the open project; it stays on screen across
+        # a switch, so nothing else would redraw it. After the switch settles.
+        QTimer.singleShot(0, self._refresh_welcome)
 
 # Guard mid-turn switches: tools could run on the wrong root. The old code checked
 # '_is_generating' and '.cancel()', which don't exist (real: '_agentic_turn_active',
@@ -9817,12 +9906,15 @@ class CortexMainWindow(QMainWindow):
                 return
             log.info(f"[SemanticSearch] Starting background indexing "
                      f"(waited {waited_ms}ms for calm, under_pressure={_under_pressure})")
-            try:
-                from src.core.semantic_search import start_background_indexing, set_indexing_progress_callback
-                set_indexing_progress_callback(self._on_semantic_indexing_progress)
-                start_background_indexing(folder_path)
-            except Exception as e:
-                log.debug(f"[SemanticSearch] Background indexing trigger skipped: {e}")
+            # The import pulls in numpy, which took ~2s on the GUI thread.
+            def _start():
+                try:
+                    from src.core.semantic_search import start_background_indexing, set_indexing_progress_callback
+                    set_indexing_progress_callback(self._on_semantic_indexing_progress)
+                    start_background_indexing(folder_path)
+                except Exception as e:
+                    log.debug(f"[SemanticSearch] Background indexing trigger skipped: {e}")
+            threading.Thread(target=_start, daemon=True, name="semantic-start").start()
         # Initial 4s settle before the first pressure check.
         QTimer.singleShot(4000, lambda: _start_indexing_when_calm(4000))
     
@@ -11065,8 +11157,9 @@ class CortexMainWindow(QMainWindow):
         for url in event.mimeData().urls():
             path = url.toLocalFile()
             if os.path.isdir(path):
-                self._open_folder_programmatic(path)
                 event.acceptProposedAction()
+                if self._confirm_switch_while_agent_runs(path):
+                    self._open_folder_programmatic(path)
                 return
             elif os.path.isfile(path):
                 self._open_file(path)

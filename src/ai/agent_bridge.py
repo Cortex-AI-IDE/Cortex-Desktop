@@ -172,6 +172,7 @@ try:
         SkillsManager,
         get_skills_manager,
         set_skills_project_root,
+        set_skills_project_root_async,
         reset_skills_manager as _reset_skills_manager,
     )
     _HAS_SKILLS = True
@@ -181,6 +182,7 @@ except ImportError:
             SkillsManager,
             get_skills_manager,
             set_skills_project_root,
+            set_skills_project_root_async,
             reset_skills_manager as _reset_skills_manager,
         )
         _HAS_SKILLS = True
@@ -14730,16 +14732,19 @@ Required behavior:
 
         # ── Auto-create .cortex/ directory structure ──
         # Every project gets its own .cortex/ (next to .git/)
-        # so memory always stays inside the working project.
-        self._auto_create_cortex_dir(path)
+        # so memory always stays inside the working project. On a worker
+        # thread: on a slow disk the mkdirs alone held the GUI for seconds.
+        threading.Thread(target=self._auto_create_cortex_dir, args=(path,),
+                         daemon=True, name="cortex-dir").start()
 
         # Skills + rules are process-wide singletons that were never told which project was
         # open, so whichever path asked first decided (usually none) and a skill installed
-        # into <project>/.claude/skills was missing all session. Set inline (~40ms reload) so
-        # the first message can't see the previous project's.
+        # into <project>/.claude/skills was missing all session. The skills reload runs on a
+        # worker (it reads every SKILL.md); get_skills_manager() waits for it, so the first
+        # message still can't see the previous project's.
         try:
             if _HAS_SKILLS:
-                set_skills_project_root(path)
+                set_skills_project_root_async(path)
             if _HAS_RULES:
                 set_rules_project_root(path)
         except Exception as e:

@@ -773,6 +773,42 @@ def set_skills_project_root(project_root: Optional[str]) -> None:
         sm.set_project_root(project_root)
 
 
+# Project switches still reloading on a worker (set_skills_project_root_async).
+# get_skills_manager() waits for them, so a lookup right after a switch never
+# answers with the previous project's skills.
+_switches_pending = 0
+_switch_target: Optional[str] = None
+_switches_cond = threading.Condition()
+_switch_lock = threading.Lock()
+
+
+def set_skills_project_root_async(project_root: Optional[str]) -> None:
+    """set_skills_project_root() on a worker thread.
+
+    The reload reads every SKILL.md; on a slow disk that held the GUI thread
+    for about a second per project switch. The newest request wins, whatever
+    order the workers run in.
+    """
+    global _switches_pending, _switch_target
+    with _switches_cond:
+        _switches_pending += 1
+        _switch_target = project_root
+
+    def _run():
+        global _switches_pending
+        try:
+            with _switch_lock:
+                set_skills_project_root(_switch_target)
+        except Exception as e:
+            logger.warning(f"[SKILL] project switch failed: {e}")
+        finally:
+            with _switches_cond:
+                _switches_pending -= 1
+                _switches_cond.notify_all()
+
+    threading.Thread(target=_run, daemon=True, name="skills-switch").start()
+
+
 def get_skills_manager(project_root: Optional[str] = None) -> SkillsManager:
     """The global SkillsManager, current with what is on disk.
 
@@ -780,6 +816,8 @@ def get_skills_manager(project_root: Optional[str] = None) -> SkillsManager:
     (standalone use); set_skills_project_root() is what the app calls.
     """
     global _skills_manager
+    with _switches_cond:
+        _switches_cond.wait_for(lambda: _switches_pending == 0, timeout=10)
     if _skills_manager is None:
         with _skills_manager_lock:
             if _skills_manager is None:

@@ -7928,6 +7928,20 @@ class InputArea(QWidget):
         model_menu.addAction(widget_action)
         self._model_menu_action = widget_action
 
+    def flash(self):
+        """Outline the bar in the accent colour for a moment, so a shortcut
+        that moved the cursor here can be seen."""
+        self.panel.setStyleSheet(
+            "QFrame#inputPanel {"
+            f"  background:{T['bg_input']}; border:1px solid {T['accent_primary']}; border-radius:0px;"
+            "}"
+        )
+        QTimer.singleShot(900, lambda: self.panel.setStyleSheet(
+            "QFrame#inputPanel {"
+            f"  background:{T['bg_input']}; border:1px solid {T['input_border']}; border-radius:0px;"
+            "}"
+        ))
+
     def retheme(self):
         """Re-apply theme tokens to the input bar's visible surfaces.
 
@@ -10127,9 +10141,11 @@ class ChatPanel(QWidget):
         # distributes extra space unpredictably.
         self.col.addStretch()
 
-    def focus_input(self):
+    def focus_input(self, flash: bool = False):
         """Focus the chat input textarea."""
         self.input_area.input.setFocus()
+        if flash:
+            self.input_area.flash()
 
     def begin_assistant_turn(self):
         self._carry_fence = ""
@@ -16148,7 +16164,9 @@ class ChatPanel(QWidget):
             # Each message is ~4-6 QTextBrowsers, all re-polished by
             # setStyleSheet() on theme switch: 34 messages / 209 widgets took
             # 75+ seconds. Trim to this cap; older messages lazy-load on scroll.
-            INITIAL_LOAD = 12  # Load last 12 messages initially (~6 turns)
+            # Last 6 messages (~3 turns): rebuilt on every project switch, and 12
+            # took 0.3-0.7s there while only the newest one or two are on screen.
+            INITIAL_LOAD = 6
 
             # Full list for lazy loading on scroll-up. Kept in locals and
             # assigned after clear_messages() below, which resets this state
