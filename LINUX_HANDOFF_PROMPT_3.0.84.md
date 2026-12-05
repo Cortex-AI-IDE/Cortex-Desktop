@@ -8,6 +8,45 @@ why "pull latest" will not work until the change is pushed.
 
 ---
 
+## What 3.0.84 is, and what it is not
+
+**No application logic changed.** The entire 3.0.84 range contains exactly one
+line of Python:
+
+```diff
+- VERSION = "3.0.83"
++ VERSION = "3.0.84"
+```
+
+That is `src/version.py`, and it is the only `.py` file the two commits touch.
+Verify it yourself:
+
+```bash
+git diff --name-only 57e7560..0a8109a | grep '\.py$'
+# src/version.py
+```
+
+Everything else is dependency bookkeeping and documentation. So on the Linux
+machine there is:
+
+- no code behaviour to re-test beyond a normal smoke run,
+- no API, database or file-format change,
+- no migration step,
+- and **your existing deb and rpm packaging scripts keep working as they are.**
+  The only line that may need a path fix is the one that names a requirements
+  file, because there is now one file instead of five.
+
+What did change is what gets installed and shipped:
+
+| | Before | After |
+|---|---|---|
+| npm packages | 8 | 2 |
+| `node_modules` on disk | 223.8 MB | 89.4 MB |
+| requirements files | 5 | 1 |
+| Python packages declared | 33 runtime, plus dev, plus a 270-package lock | 46, pinned, all platforms |
+
+---
+
 ## What changed on the Windows machine
 
 Two dependency cleanups, both verified rather than assumed. Full method and
@@ -66,35 +105,19 @@ Kept despite having no direct `import`, because they are used another way:
 
 ---
 
-## Prerequisite: these changes are NOT committed yet
+## The change is already pushed
 
-On the Windows machine the work sits in the working tree, unstaged:
+It is on `origin/main` as two commits, so a plain `git pull` on the Linux
+machine is all that is needed:
 
 ```
- M .github/workflows/macos-build.yml
- M .github/workflows/quality-ratchet.yml
- M MACOS-PORT.md
- M package.json
- M package-lock.json
- M requirements.txt
- M Docs/quality-baseline.md
- D requirements-dev.txt
- D requirements-linux.txt
- D requirements-linux-dev.txt
- D requirements-lock.txt
-?? DEPENDENCIES.md
-?? LINUX_HANDOFF_PROMPT_3.0.84.md
+0a8109a  chore(release): 3.0.84
+f77b496  chore(deps): drop six dead npm packages and collapse five requirements files
 ```
 
-So `git pull` on the Linux machine returns the old tree. One of these must
-happen before the prompt below can succeed:
-
-1. **Commit and push on Windows first** (needs the owner's approval), or
-2. Apply the same edits by hand on Linux.
-
-If you are the agent on Linux and `requirements.txt` still has 33 entries and
-`requirements-dev.txt` still exists, you are on the old tree. Stop and say so
-instead of building.
+Verify you have it before building. If `requirements.txt` still has 33 entries,
+or `requirements-dev.txt` still exists, you are on the old tree: pull again and
+report, do not build.
 
 ### Files that will NOT arrive through git
 
@@ -119,7 +142,7 @@ spec and build script, replacing any reference to `requirements-linux.txt` or
 |---|---|
 | Remote | `https://github.com/Cortex-AI-IDE/Cortex-Desktop.git` (`origin`) |
 | Branch | `main` |
-| HEAD on Windows | `57e7560` (before the dependency commit) |
+| HEAD, pushed to `origin/main` | `0a8109a` |
 | Version source of truth | `src/version.py` -> `VERSION = "3.0.84"` |
 | Tracked files | 2688 |
 | Python in the Windows venv | 3.14.0 |
@@ -146,12 +169,22 @@ without asking first.
 
 ---
 
+## 0. Pull it
+
+The change is on `origin/main`. Nothing else on this machine needs to change
+first.
+
+```bash
+git status --short          # expect clean; commit or stash your own work first
+git pull origin main
+```
+
 ## 1. Confirm you actually have the change
 
 Do not build until all four of these are true:
 
 ```bash
-git log --oneline -3
+git log --oneline -3        # expect 0a8109a chore(release): 3.0.84 on top
 grep -c -vE '^\s*#|^\s*$' requirements.txt     # expect 46
 ls requirements*.txt                            # expect exactly one file
 python -c "import json;print(json.load(open('package.json')))"
@@ -164,8 +197,8 @@ Expected:
   and `requirements-lock.txt` are gone.
 - `package.json` lists exactly `monaco-editor` and `@vscode/ripgrep`.
 
-If any of that is false, you are on the old tree. Report it and stop. The
-change may still be uncommitted on Windows; see the prerequisite section above.
+If any of that is false, you are on the old tree. Report it and stop rather
+than building from a tree that still expects five requirements files.
 
 ## 2. Install from the single file
 
@@ -200,9 +233,14 @@ to work around it.
 
 ## 4. Build
 
+Use your existing deb and rpm packaging scripts exactly as you always have.
+They do not need rewriting: no application code changed in this release, so
+the only edit is the requirements path you fixed in step 3.
+
 ```bash
-# your existing Linux packaging entry point, unchanged except for the
-# requirements path you fixed in step 3
+# your usual Linux packaging entry point
+#   deb: your existing build script / dpkg-deb step
+#   rpm: your existing build script / rpmbuild spec
 ```
 
 The build must find `node_modules/monaco-editor/min/vs/loader.js`. If it is
