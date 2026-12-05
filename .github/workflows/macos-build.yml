@@ -146,12 +146,12 @@ jobs:
         with:
           python-version: '3.12'
           cache: 'pip'
-          cache-dependency-path: requirements-dev.txt
+          cache-dependency-path: requirements.txt
 
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements-dev.txt
+          python -m pip install -r requirements.txt
           # pywinpty is marked sys_platform == "win32" in requirements.txt and
           # must stay absent: the POSIX PTY comes from the standard library.
           python -c "import pty, termios, fcntl; print('posix pty modules ok')"

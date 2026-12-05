@@ -219,9 +219,9 @@ is why the job is short.
 
 The old `if os.name != 'nt': return None` is gone. Non-Windows now goes through
 the `keyring` library, which on macOS talks to the Keychain when the library and
-its backend are present. But `keyring` is listed in `requirements-linux.txt`, not
-in `requirements.txt`, so a plain `pip install -r requirements.txt` on your Mac
-leaves it out and the keys land in the encrypted vault instead.
+its backend are present. `keyring` is in `requirements.txt` for every platform
+with no marker, so a plain `pip install -r requirements.txt` on your Mac does
+install it and the keys go to the Keychain.
 
 Either is safe. The vault is AES-GCM under a master secret that *is* in the
 Keychain, so the file is unreadable without it. If you want Keychain parity with
@@ -263,7 +263,7 @@ are correctness and polish.
 | 9 | **Build** | `bin/rg.exe` | A 5.2 MB **Windows** binary cannot run on macOS | Do not ship it. Use `brew install ripgrep` or the npm package |
 | 10 | **Build** | `src/utils/pyinstaller_hooks/hook-winpty.py` | Bundles `conpty.dll`, `winpty.dll`, `winpty-agent.exe`, `OpenConsole.exe` | Mac spec must not reference it |
 | 11 | **Build** | `src/utils/runtime_hook_noconsole.py` | Hides the Windows console window via the Win32 API | Skip it in the mac spec |
-| 12 | **Build** | `requirements-dev.txt` | `pywin32-ctypes==0.2.3` and `pefile==2024.8.26` are Windows-only. They install but do nothing | Leave them or strip them |
+| 12 | **Build** | `requirements.txt` | `pywin32-ctypes` and `pefile` are Windows-only PyInstaller backends, now marked `; sys_platform == "win32"` | Nothing to do: they never install on macOS |
 | 13 | **Packaging** | `src/assets/logo/logo.ico` | macOS wants `.icns` | Convert `app.png` with `iconutil` |
 | 14 | **Nice to have** | `src/agent/src/utils/powershell/` and `src/agent/src/tools/PowerShellTool/` | Entire PowerShell tool subtree, Windows by design | Leave in place, gate at runtime |
 
@@ -314,7 +314,7 @@ current 3.0.82 ones.
 
 | Item | Effect on macOS | Where |
 |------|-----------------|-------|
-| Per-provider API keys | They work. Off Windows they go through the `keyring` library, which reaches the Keychain when `keyring` is installed, and the encrypted vault when it is not. `keyring` is in `requirements-linux.txt` but not `requirements.txt`, so a plain install takes the vault path | `src/core/key_manager.py:609`, backend at line 144 |
+| Per-provider API keys | They work. Off Windows they go through the `keyring` library, which reaches the Keychain when `keyring` is installed, and the encrypted vault when it is not. `keyring` is in `requirements.txt` for every platform, so a plain install takes the Keychain path | `src/core/key_manager.py:609`, backend at line 144 |
 | The agent's recoverable delete | On macOS `gio` is usually absent, so `_build_recovery_delete_command` returns `None` and an `rm` is not rewritten to a recoverable delete. The right fix is a `send2trash` branch for darwin | `src/ai/agent_bridge.py:1405` |
 | The `PowerShell` tool | It stays in the interaction-mode sets, which is about Ask mode rather than platform. The `Bash` tool description steers the model to POSIX syntax | `src/ai/agent_bridge.py:2849` |
 | `windows_terminal.py` | A legacy panel the main window does not use | `src/ui/components/windows_terminal.py` |
@@ -374,7 +374,7 @@ instead of your code, because the app reads
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install -r requirements-dev.txt
+python -m pip install -r requirements.txt
 ```
 
 Your prompt should now begin with `(.venv)`. Every command from here assumes it
@@ -384,9 +384,10 @@ is still active. If you open a new terminal tab, run
 Qt and PyQt6-WebEngine are the large downloads. This step is the slowest part
 of the whole process.
 
-If you would rather not install the development tooling, `requirements.txt`
-alone is enough to run the app. Use `requirements-dev.txt` if you intend to
-build a `.dmg` later, since PyInstaller is in it.
+There is one requirements file for every platform. `requirements.txt` holds the
+runtime packages, the PyInstaller build tools and the test tools, with platform
+markers, so this single command is enough both to run the app and to build a
+`.dmg` later.
 
 ### Step 4: First run (about 2 minutes)
 

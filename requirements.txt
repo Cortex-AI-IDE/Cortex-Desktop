@@ -1,90 +1,128 @@
 # ---------------------------------------------------------------------------
-# Cortex AI IDE - runtime dependencies
+# Cortex AI IDE - the only requirements file
 #
-# Install with:
 #     python -m pip install -r requirements.txt
 #
-# For development (adds pytest, black, PyInstaller and type stubs):
-#     python -m pip install -r requirements-dev.txt
+# One file for Windows, Linux and macOS. Platform differences are expressed
+# with environment markers at the end of a line, so the same command works
+# everywhere and pip installs only what that machine needs:
 #
-# The versions below are the minimums this release was built and tested
-# against.  Requirements are grouped by what they power so you can see at a
-# glance why a package is here.  Everything in this file is a direct import
-# found in src/; transitive dependencies are left to pip to resolve.
+#     pywinpty==3.1.0        ; sys_platform == "win32"
+#     secretstorage==3.5.0   ; sys_platform == "linux"
+#     audioop-lts==0.2.2     ; python_version >= "3.13"
 #
-# For a byte-exact reproduction of the maintainer's build environment use
-# requirements-lock.txt instead (a full `pip freeze`).
+# Pins are exact, taken from the environment the 3.0.83 release was built and
+# tested in, so a fresh clone reproduces it. To move one forward, bump the pin
+# and rebuild; do not switch them to open ranges.
+#
+# Only direct dependencies are listed. Transitive packages (idna, anyio,
+# httpx's deps, pyinstaller's altgraph, pytest's pluggy, ...) are left to pip
+# to resolve from these pins.
+#
+# EVERY LINE HERE IS VERIFIED USED. Before this file replaced five separate
+# ones (requirements-dev, requirements-linux, requirements-linux-dev and
+# requirements-lock), each package was checked against real imports in src/,
+# tools/ and tests/, including string-based use such as BeautifulSoup(html,
+# 'lxml') and the lazy `import keyring` in src/core/key_manager.py. Packages
+# that had no import and no string reference were removed, not assumed dead.
+# See Docs/DEPENDENCIES.md for the method.
 # ---------------------------------------------------------------------------
 
 # --- GUI -------------------------------------------------------------------
-# The whole desktop shell.  PyQt6-WebEngine supplies the four embedded
-# Chromium panels: file explorer, editor/chat, terminal and live preview.
-PyQt6>=6.6
-PyQt6-WebEngine>=6.6
+# The desktop shell. PyQt6-WebEngine supplies the embedded Chromium panels:
+# chat transcript, code editor, terminal and live preview.
+PyQt6==6.11.0
+PyQt6-WebEngine==6.11.0
 
 # --- HTTP and LLM providers ------------------------------------------------
-# requests/urllib3 drive the provider REST calls, aiohttp and httpx handle
-# streaming responses, anthropic and openai are the two native SDKs.
-# mcp is the Model Context Protocol client that loads external tool servers.
-requests>=2.31
-urllib3>=2.2
-certifi>=2024.2.2
-httpx>=0.27
-aiohttp>=3.9
-anthropic>=0.34
-openai>=1.40
-mcp>=1.0
+# requests/urllib3/certifi drive the provider REST calls, httpx handles
+# streaming, anthropic and openai are the two native SDKs, and mcp is the
+# Model Context Protocol client that loads external tool servers.
+requests==2.34.2
+urllib3==2.8.0
+certifi==2026.10.19
+httpx==0.28.1
+anthropic==2.1.0
+openai==3.36.1
+mcp==2.3.0
+# Imported directly for AnyUrl validation in src/services/mcp_manager.py.
+pydantic==2.14.1
 
 # --- Terminal --------------------------------------------------------------
-# ConPTY process hosting for the integrated terminal ("Cortex AI" tab).
-pywinpty>=2.0; sys_platform == "win32"
+# ConPTY process hosting for the integrated terminal. Windows only: Linux and
+# macOS use the pty backend.
+pywinpty==3.1.0 ; sys_platform == "win32"
 
-# --- Configuration and serialization --------------------------------------
-python-dotenv>=1.0
-PyYAML>=6.0
-orjson>=3.9
-typing_extensions>=4.9
+# --- Configuration and serialization ---------------------------------------
+python-dotenv==1.2.4
+PyYAML==6.0.3
+orjson==3.13.0
+typing_extensions==4.16.0
 
-# --- Cryptography ----------------------------------------------------------
-# Encrypts API keys at rest and signs secure transmissions.
-cryptography>=42.0
+# --- Cryptography and secrets ----------------------------------------------
+# cryptography encrypts the API-key vault at rest. keyring reaches the OS
+# keystore: Credential Manager on Windows, Keychain on macOS, Secret Service
+# on Linux, whose backend is secretstorage. Without keyring the app still
+# works, but every key goes to the encrypted vault and asks for the master
+# password, which is the wrong path on macOS and Windows.
+cryptography==50.0.2
+keyring==25.7.0
+secretstorage==3.5.0 ; sys_platform == "linux"
 
-# --- Code intelligence and search -----------------------------------------
-# numpy backs the vector math in semantic search and the code chunker.
-numpy>=1.26
+# --- Code intelligence and search ------------------------------------------
+# numpy backs the vector math in semantic search and the code chunker. regex
+# is used by the streaming renderer in src/ui/stream_text.py.
+numpy==2.5.4
+regex==2026.9.29
 
 # --- Chat rendering --------------------------------------------------------
-# mistune parses Markdown into the chat transcript, Pygments tokenizes code
-# blocks, Pillow decodes pasted and generated images, flatlatex renders the
-# LaTeX inside math blocks.
-mistune>=3.0
-Pygments>=2.17
-Pillow>=10.3
-flatlatex>=0.15
-# Red squiggles in the chat input (chat_panel imports SpellChecker). It was
-# imported by the code and protected in cortex.spec with its dictionary data,
-# but never listed here, so a fresh clone silently lost spellcheck and the
-# spec's collect_data_files('spellchecker') copied nothing.
-pyspellchecker>=0.8
+# mistune parses Markdown into the transcript (there is no Markdown renderer
+# in JavaScript), Pygments tokenizes code blocks, Pillow decodes pasted and
+# generated images, flatlatex renders LaTeX inside math blocks, and
+# pyspellchecker draws the red squiggles in the chat input.
+mistune==3.4.0
+Pygments==2.21.0
+Pillow==13.0.0
+flatlatex==0.15
+pyspellchecker==0.9.1
 
-# --- System and process ---------------------------------------------------
-psutil>=5.9
-send2trash>=1.8.2
+# --- System and process ----------------------------------------------------
+psutil==7.2.2
+send2trash==2.1.0
 
-# --- Agent tools and skills ------------------------------------------------
-# These back the document and web tools the agent uses (PDF and Office
-# reading, HTML scraping for WebFetch, spreadsheet imports).  The app degrades
-# gracefully if one is missing: the matching tool reports that it is
-# unavailable instead of crashing.
-beautifulsoup4>=4.12
-lxml>=5.2
-defusedxml>=0.7.1
-pypdf>=4.2
-pypdfium2>=4.30
-openpyxl>=3.1
-python-docx>=1.1
-xlrd>=2.0
+# --- Document and web tools -------------------------------------------------
+# These back the agent's document and web tools: PDF and Office reading, HTML
+# scraping for WebFetch, spreadsheets. The app degrades gracefully when one is
+# missing: the matching tool reports itself unavailable instead of crashing.
+# lxml is required, not optional: it is the BeautifulSoup parser named in
+# src/ai/agent_bridge.py and the web_fetch tool.
+beautifulsoup4==4.15.0
+lxml==6.1.3
+pypdf==6.21.2
+pypdfium2==5.14.0
+openpyxl==3.1.5
+python-docx==1.2.0
+xlrd==2.0.2
 
-# --- Python 3.13 and newer -------------------------------------------------
-# The stdlib audioop module was removed in Python 3.13.  Voice input uses it.
-audioop-lts>=0.2.2; python_version >= "3.13"
+# --- Python 3.13 and newer --------------------------------------------------
+# The stdlib audioop module was removed in 3.13 and voice input uses it.
+audioop-lts==0.2.2 ; python_version >= "3.13"
+
+# --- Build and packaging ----------------------------------------------------
+# PyInstaller produces the exe; build.ps1 installs this file before invoking
+# it. pefile and pywin32-ctypes are Windows-only PyInstaller backends.
+pyinstaller==6.20.0
+pyinstaller-hooks-contrib==2026.5
+pefile==2024.8.26 ; sys_platform == "win32"
+pywin32-ctypes==0.2.3 ; sys_platform == "win32"
+
+# --- Tests, formatters and type stubs ---------------------------------------
+# Not needed to run the app, needed to change it. pytest-qt drives the PyQt6
+# widgets in tests/; ruff is the gate in tools/quality_ratchet.py.
+pytest==9.1.1
+pytest-qt==4.5.0
+black==26.5.1
+ruff==0.14.5
+autopep8==2.3.2
+types-PyYAML==6.0.12.20260518
+types-requests==2.33.0.20260518

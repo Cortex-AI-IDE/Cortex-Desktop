@@ -15,7 +15,7 @@ on:
       - 'plugins/**'
       - 'tools/**'
       - 'pyproject.toml'
-      - 'requirements-dev.txt'
+      - 'requirements.txt'
       - '.github/workflows/quality-ratchet.yml'
 
 permissions:
