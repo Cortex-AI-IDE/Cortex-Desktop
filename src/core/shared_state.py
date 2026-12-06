@@ -363,11 +363,14 @@ def read_provider_key_file(provider: str) -> Optional[str]:
     return value.strip() if isinstance(value, str) and value.strip() else None
 
 
+MIN_PROVIDER_KEY_LENGTH = 8
+
+
 def write_provider_key_file(provider: str, api_key: str) -> None:
     """Mirror a provider key into secrets.json for a keyring-less CLI."""
     name = _canonical_provider(provider)
     clean = (api_key or "").strip()
-    if name not in PROVIDER_KEY_NAMES or not clean:
+    if name not in PROVIDER_KEY_NAMES or len(clean) < MIN_PROVIDER_KEY_LENGTH:
         return
     file = _read_json(_paths()["secrets"], {})
     if not isinstance(file, dict):
@@ -388,6 +391,27 @@ def clear_provider_key_file(provider: str) -> None:
     providers.pop(name, None)
     file["providers"] = providers
     _write_json_atomic(_paths()["secrets"], file)
+
+
+def migrate_provider_keys() -> None:
+    """Copy existing KeyManager provider keys into secrets.json once per run.
+
+    The CLI has no OS keyring helper on every platform (this machine has no
+    `secret-tool`), so the 0600 file is its only view. Keys saved before 3.0.86
+    were never mirrored; this fills that gap without asking the user to re-enter
+    them.
+    """
+    if not _keyring_enabled():
+        return
+    km = _key_manager()
+    for name in sorted(PROVIDER_KEY_NAMES):
+        try:
+            value = km.get_key(name)
+        except Exception as exc:
+            log.debug("[SharedState] provider-key migration skipped for %s: %s", name, exc)
+            continue
+        if value:
+            write_provider_key_file(name, value)
 
 
 # ---------------------------------------------------------------------------

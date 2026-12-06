@@ -618,6 +618,7 @@ def get_settings() -> Settings:
             from src.core import shared_state
             shared_state.migrate_from_settings(_settings._data)
             shared_state.migrate_secrets()
+            shared_state.migrate_provider_keys()
             shared_state.pull_remote_into_settings(_settings)
             shared_state.pull_preferences_into_settings(_settings, force=True)
         except Exception as exc:

@@ -22,6 +22,8 @@ Cortex 3.0.84
 
 Cortex 3.0.86
 
+- Existing provider API keys are copied to the shared settings on first launch, so Cortex CLI can use keys that were saved before this release.
+
 - One setup now works in both Cortex Desktop and Cortex CLI. Telegram/Slack pairing, approved users, notification switches, voice language, MCP servers, switched-on skills, your provider and default model all live under `~/.cortex/` and are read by both apps. A change made in one is visible in the other.
 
 - Provider API keys are shared. Save an OpenAI, Anthropic, Google, OpenRouter, DeepSeek, MiMo or Qwen (Alibaba) key in either app and it works in the other, through the OS keyring with a private 0600 file as fallback.
