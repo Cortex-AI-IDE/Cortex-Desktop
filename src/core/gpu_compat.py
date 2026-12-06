@@ -26,7 +26,16 @@ _DISPLAY_CLASS_KEY = (
 # Modern Ryzen-APU drivers (2020+) are fine, so date matters, not vendor.
 _OLD_DRIVER_CUTOFF_YEAR = 2017
 
-_BASIC_ADAPTER_MARKERS = ("basic display adapter", "basic render adapter")
+_BASIC_ADAPTER_MARKERS = (
+    "basic display adapter", "basic render adapter", "basic render driver",
+)
+# Claude Desktop ships the same two certain-bad vendor classes: microsoft_basic
+# (5140) and virtual (VMware/VirtualBox/Hyper-V). A guest adapter cannot
+# composite, so a machine with nothing else gets SwiftShader.
+_VIRTUAL_ADAPTER_MARKERS = (
+    "vmware", "virtualbox", "hyper-v", "hyperv", "virtual display",
+    "virtual video", "citrix", "parallels",
+)
 _AMD_MARKERS = ("amd", "radeon", "ati radeon", "ati mobility", "ati ")
 _INTEL_MARKERS = ("intel",)
 
@@ -146,6 +155,15 @@ def _is_basic_adapter(gpu: Dict) -> bool:
     return any(marker in desc for marker in _BASIC_ADAPTER_MARKERS)
 
 
+def _is_virtual_adapter(gpu: Dict) -> bool:
+    desc = gpu.get("desc", "").lower()
+    return any(marker in desc for marker in _VIRTUAL_ADAPTER_MARKERS)
+
+
+def _is_unusable_adapter(gpu: Dict) -> bool:
+    return _is_basic_adapter(gpu) or _is_virtual_adapter(gpu)
+
+
 def _is_amd_adapter(gpu: Dict) -> bool:
     desc = gpu.get("desc", "").lower()
     return any(marker in desc for marker in _AMD_MARKERS)
@@ -166,14 +184,13 @@ def classify_gpus(gpus: List[Dict]) -> Tuple[str, str]:
     if not gpus:
         return ("gpu", "no adapters enumerated (unknown hardware)")
 
-    real = [g for g in gpus if not _is_basic_adapter(g)]
+    real = [g for g in gpus if not _is_unusable_adapter(g)]
 
-    # Every adapter is the Microsoft fallback driver => no real GPU driver
-    # is installed at all. Chromium cannot composite on it; this is the
-    # guaranteed-blank case (common on freshly-imaged older PCs).
+    # Nothing but fallback or virtual adapters => no GPU that can composite.
+    # This is the guaranteed-blank case (freshly-imaged older PCs, VMs).
     if not real:
         names = "; ".join(g.get("desc", "?") for g in gpus[:3])
-        return ("software", f"only Microsoft fallback adapter present ({names})")
+        return ("software", f"only fallback/virtual adapter present ({names})")
 
     # AMD/ATI with a driver older than the cutoff year. Date must actually
     # parse: unknown age stays on GPU and lets the runtime probe decide.
@@ -223,10 +240,10 @@ def gpu_inventory_summary(gpus: Optional[List[Dict]] = None) -> str:
 # Crash fallback: Qt WebEngine runs Chromium GPU code inside Cortex.exe
 # (Chrome_InProcGpuThread), so a driver crash kills the app, not just a GPU
 # process (Store 3.0.73 NVIDIA d3d11/nvwgf2umx; crash.log 3.0.78 two AVs).
-# A fatal native exception with NO "Current thread" in faulthandler means
-# Chromium's GPU thread. One such crash in a week switches next launch to
-# CPU, with an opt-out prompt. One, not two: two crashes four minutes apart
-# already cost the user their work twice on 2026-11-21.
+# Chromium's GPU thread is only visible to faulthandler as a fatal exception
+# whose current thread has no Python frame. One such crash in a week switches
+# the next launch to CPU, with an opt-out prompt. One, not two: two crashes
+# four minutes apart already cost the user their work twice on 2026-11-21.
 
 CRASH_LOG = os.path.join(os.path.expanduser("~"), ".cortex", "crash.log")
 CRASH_WINDOW_DAYS = 7
@@ -263,7 +280,12 @@ def native_thread_crashes(path: Optional[str] = None, since: Optional[_dt.dateti
             if line.startswith("Windows fatal exception:") and any(
                     m in line for m in _FATAL_MARKERS):
                 after = body.splitlines()[line_no + 1:]
-                if not any(l.startswith("Current thread 0x") for l in after):
+                # faulthandler prints "Current thread" even with no Python
+                # frame, so that header proves nothing; <no Python frame>
+                # does. crash.log 2026-09-27 scores 0 without this test.
+                native = any("<no Python frame>" in t for t in after)
+                if native or not any(t.startswith("Current thread 0x")
+                                     for t in after):
                     found.append(started)
                 break
     return found
