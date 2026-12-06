@@ -157,6 +157,7 @@
     // rather than at startup: the pairing state can change while this
     // window is open (the code expires, or /pair arrives).
     if (id === 'telegram' && bridge) loadTelegram();
+    if (id === 'slack' && bridge) loadSlack();
     // Fetch version when About section is shown
     if (id === 'about' && bridge) {
       callBridge(["getVersion"], []).then(v => {
@@ -926,6 +927,196 @@
       .catch(() => showToast("Could not save Telegram settings"));
   }
 
+  /* ═══════════ SLACK ═══════════
+     Same shape as Telegram, with two tokens. Telegram's helpers are reused
+     where they take an element id; everything else is a separate copy so
+     the two pages never read each other's state. */
+  const SL_EVENT_IDS = {
+    started: "slEvStarted",
+    blocked: "slEvBlocked",
+    finished: "slEvFinished",
+    failed: "slEvFailed",
+  };
+  const SL_LOCKED_IDS = [
+    "slEnabled", "slEvStarted", "slEvBlocked", "slEvFinished",
+    "slQuietEnabled", "slQuietStart", "slQuietEnd",
+    "slPairExpiry", "slPairReusable", "slInbound", "slSummary",
+    "slBot", "slApp", "slBotChange", "slAppChange", "slSaveTokens", "slTokensCancel",
+    "slCreateApp", "slPair", "slTest",
+  ];
+  let slHasBot = false;
+  let slHasApp = false;
+  let slPaired = false;
+  let slSubscribed = true;
+  let slSignedIn = true;
+  let slInboundKnown = false;
+  let slSummaryKnown = false;
+
+  function slHint(text, isError) { setNote("slPairHint", text, isError ? "error" : ""); }
+  function slTokenHint(text, isError) { setNote("slTokenHint", text, isError ? "error" : ""); }
+
+  function slSetStep(name, state) {
+    const el = document.querySelector('.tg-step[data-sl-step="' + name + '"]');
+    if (!el) return;
+    el.classList.remove("is-done", "is-next");
+    if (state) el.classList.add(state);
+  }
+
+  function slSetPairCode(value) {
+    const el = $("slPairCode");
+    if (!el) return;
+    el.textContent = value || "--------";
+    el.classList.toggle("is-set", !!value);
+  }
+
+  function renderSlackStatus(inbound) {
+    const hasToken = slHasBot && slHasApp;
+    const card = $("slStatus");
+    if (card) card.classList.toggle("is-live", slSubscribed && hasToken && slPaired);
+    if (card) card.classList.toggle("is-locked", !slSubscribed);
+
+    let heading = "Not connected";
+    let detail = "Create the Slack app below, then paste its two tokens.";
+    if (!slSubscribed) {
+      heading = slSignedIn ? "Needs a subscription" : "Sign in needed";
+      detail = slSignedIn
+        ? "Slack is included with Cortex Pro. Upgrade from Help -> Upgrade to Pro, then reopen this page."
+        : "Slack is included with Cortex Pro. Sign in from Settings > Profile, then reopen this page.";
+    } else if (!hasToken && (slHasBot || slHasApp)) {
+      heading = "One token missing";
+      detail = slHasBot ? "The app token (xapp-) is still needed." : "The bot token (xoxb-) is still needed.";
+    } else if (hasToken && !slPaired) {
+      heading = "Tokens saved, not paired";
+      detail = "Show a code, then send pair CODE to the Cortex app in Slack.";
+    } else if (hasToken && slPaired) {
+      heading = "Connected";
+      detail = inbound
+        ? "Reports arrive in Slack, and prompts you send there run on this PC."
+        : "Reports arrive in Slack. Prompts are off, so messages you send are ignored.";
+    }
+    const title = $("slStatusTitle");
+    if (title) title.textContent = heading;
+    const text = $("slStatusText");
+    if (text) text.textContent = detail;
+
+    const on = slSubscribed;
+    slSetStep("app", !on ? "" : (slHasBot || slHasApp) ? "is-done" : "is-next");
+    slSetStep("token", !on ? "" : hasToken ? "is-done" : (slHasBot || slHasApp) ? "is-next" : "");
+    slSetStep("pair", !on ? "" : slPaired ? "is-done" : hasToken ? "is-next" : "");
+    slSetStep("prompts", !on || !slPaired ? "" : inbound ? "is-done" : "is-next");
+  }
+
+  function refreshSlackDependents() {
+    [
+      ["slEvFinished", "slSummaryRow", ["slSummary"]],
+      ["slQuietEnabled", "slQuietWindow", ["slQuietStart", "slQuietEnd"]],
+    ].forEach(([parentId, rowId, controlIds]) => {
+      const parent = $(parentId);
+      const row = $(rowId);
+      if (!parent || !row) return;
+      const off = !parent.checked || !slSubscribed;
+      row.classList.toggle("is-off", off);
+      controlIds.forEach((id) => { const el = $(id); if (el) el.disabled = off; });
+    });
+  }
+
+  function applySlackLock() {
+    SL_LOCKED_IDS.forEach((id) => { const el = $(id); if (el) el.disabled = !slSubscribed; });
+    refreshSlackDependents();
+  }
+
+  /* Each token row is a mask until Change is pressed; Save and Cancel are
+     shared, so Cancel shows whenever at least one field is open over a
+     saved token. */
+  function slTokenMode(editBot, editApp) {
+    const rows = [["slBot", slHasBot, editBot], ["slApp", slHasApp, editApp]];
+    rows.forEach(([id, saved, editing]) => {
+      const showSaved = saved && !editing;
+      const mask = $(id + "Saved");
+      const edit = $(id + "Edit");
+      if (mask) mask.hidden = !showSaved;
+      if (edit) edit.hidden = showSaved;
+      const field = $(id);
+      if (field) field.value = "";
+    });
+    const anyOpen = (!slHasBot || editBot) || (!slHasApp || editApp);
+    const actions = $("slTokenActions");
+    if (actions) actions.hidden = !anyOpen;
+    const cancel = $("slTokensCancel");
+    if (cancel) cancel.hidden = !((slHasBot && editBot) || (slHasApp && editApp));
+  }
+
+  function applySlackSettings(data) {
+    if (!data || typeof data !== "object") return;
+    const enabled = $("slEnabled");
+    if (enabled) enabled.checked = !!data.enabled;
+    const events = data.events || [];
+    for (const [name, id] of Object.entries(SL_EVENT_IDS)) {
+      const el = $(id);
+      if (el) el.checked = events.includes(name);
+    }
+    const quiet = $("slQuietEnabled");
+    if (quiet) quiet.checked = !!data.quietEnabled;
+    if (data.quietStart && $("slQuietStart")) $("slQuietStart").value = data.quietStart;
+    if (data.quietEnd && $("slQuietEnd")) $("slQuietEnd").value = data.quietEnd;
+    const expiry = $("slPairExpiry");
+    if (expiry) {
+      const wanted = String(data.pairExpiry || "60m");
+      const offered = Array.from(expiry.options).map((option) => option.value);
+      expiry.value = offered.includes(wanted) ? wanted : "60m";
+    }
+    const reusable = $("slPairReusable");
+    if (reusable) reusable.checked = !!data.pairReusable;
+    const inbound = $("slInbound");
+    if (inbound) inbound.checked = !!data.inbound;
+    const summary = $("slSummary");
+    if (summary) summary.checked = data.summaryEnabled !== false;
+
+    slHasBot = !!data.hasBotToken;
+    slHasApp = !!data.hasAppToken;
+    slPaired = !!data.paired;
+    slSubscribed = data.subscribed !== false;
+    slSignedIn = data.signedIn !== false;
+    slTokenMode(false, false);
+    slHint("", false);
+    slTokenHint("", false);
+    renderSlackStatus(!!data.inbound);
+    applySlackLock();
+    slInboundKnown = true;
+    slSummaryKnown = true;
+  }
+
+  function loadSlack() {
+    callBridge(["getSlackSettings"], [])
+      .then((raw) => applySlackSettings(typeof raw === "string" ? JSON.parse(raw) : raw))
+      .catch(() => {
+        const title = $("slStatusTitle");
+        if (title) title.textContent = "Status unavailable";
+        const text = $("slStatusText");
+        if (text) text.textContent = "The saved Slack settings could not be read. Reopen this page to try again.";
+      });
+  }
+
+  function saveSlackSettings() {
+    const events = Object.entries(SL_EVENT_IDS)
+      .filter(([, id]) => $(id) && $(id).checked)
+      .map(([name]) => name);
+    const payload = {
+      enabled: !!($("slEnabled") && $("slEnabled").checked),
+      events: events,
+      quietEnabled: !!($("slQuietEnabled") && $("slQuietEnabled").checked),
+      quietStart: $("slQuietStart") ? $("slQuietStart").value : "22:00",
+      quietEnd: $("slQuietEnd") ? $("slQuietEnd").value : "07:00",
+      pairExpiry: $("slPairExpiry") ? $("slPairExpiry").value : "60m",
+      pairReusable: !!($("slPairReusable") && $("slPairReusable").checked),
+    };
+    if (slInboundKnown) payload.inbound = !!($("slInbound") && $("slInbound").checked);
+    if (slSummaryKnown) payload.summaryEnabled = !!($("slSummary") && $("slSummary").checked);
+    callBridge(["saveSlackSettings"], [JSON.stringify(payload)])
+      .then((result) => showToast(result === "ok" ? "Slack settings saved" : "Could not save Slack settings"))
+      .catch(() => showToast("Could not save Slack settings"));
+  }
+
   /* ═══════════ DOM READY ═══════════ */
   document.addEventListener("DOMContentLoaded", () => {
 
@@ -1077,6 +1268,118 @@
         showToast("Bot removed");
         loadTelegram();
       }).catch(() => tgHint("Could not remove the bot.", true));
+    });
+
+    /* ── Slack ── */
+    ["slEnabled", "slEvStarted", "slEvBlocked", "slEvFinished", "slEvFailed",
+     "slQuietEnabled", "slQuietStart", "slQuietEnd",
+     "slPairExpiry", "slPairReusable", "slInbound", "slSummary"].forEach((id) => {
+      $(id)?.addEventListener("change", () => saveSlackSettings());
+    });
+    $("slInbound")?.addEventListener("change", (event) => {
+      if (slPaired) renderSlackStatus(!!event.target.checked);
+    });
+    ["slEvFinished", "slQuietEnabled"].forEach((id) => {
+      $(id)?.addEventListener("change", refreshSlackDependents);
+    });
+
+    $("slCreateApp")?.addEventListener("click", () => {
+      if (bridge && typeof bridge.openSlackCreateApp === "function") {
+        bridge.openSlackCreateApp();
+        showToast("Opening Slack in your browser");
+      } else {
+        showToast("Could not open Slack.");
+      }
+    });
+
+    $("slBotChange")?.addEventListener("click", () => {
+      slTokenMode(true, !$("slAppEdit")?.hidden && slHasApp);
+      $("slBot")?.focus();
+    });
+    $("slAppChange")?.addEventListener("click", () => {
+      slTokenMode(!$("slBotEdit")?.hidden && slHasBot, true);
+      $("slApp")?.focus();
+    });
+    $("slTokensCancel")?.addEventListener("click", () => {
+      slTokenMode(false, false);
+      slTokenHint("", false);
+    });
+
+    $("slSaveTokens")?.addEventListener("click", () => {
+      const bot = ($("slBot")?.value || "").trim();
+      const app = ($("slApp")?.value || "").trim();
+      /* Empty fields never reach the bridge; Remove app is the only way a
+         token leaves the vault. */
+      if (!bot && !app) {
+        slTokenHint("Paste a token first.", true);
+        return;
+      }
+      callBridge(["saveSlackTokens"], [bot, app]).then((result) => {
+        if (result === "ok") {
+          showToast("Tokens saved");
+          loadSlack();
+        } else if (result === "bad-bot") {
+          slTokenHint("The bot token should start with xoxb-. Copy it from Install App in your Slack app.", true);
+        } else if (result === "bad-app") {
+          slTokenHint("The app token should start with xapp-. Generate it under Basic Information, App-Level Tokens.", true);
+        } else {
+          slTokenHint("Could not save the tokens.", true);
+        }
+      }).catch(() => slTokenHint("Could not save the tokens.", true));
+    });
+
+    $("slPair")?.addEventListener("click", () => {
+      callBridge(["startSlackPairing"], [], 20000).then((result) => {
+        if (result === "!already-paired") {
+          slHint("Slack is already paired. Unpair first to pair a different direct message.", true);
+          return;
+        }
+        if (result === "!no-token") {
+          slHint("Save both tokens first.", true);
+          return;
+        }
+        if (result === "!no-subscription") {
+          slHint("Slack needs a Cortex subscription. Upgrade from Help -> Upgrade to Pro.", true);
+          return;
+        }
+        if (!result) {
+          slHint("Could not start pairing.", true);
+          return;
+        }
+        slSetPairCode(result);
+        const expiry = $("slPairExpiry") ? $("slPairExpiry").value : "60m";
+        const phrase = TG_EXPIRY_PHRASE[expiry] || TG_EXPIRY_PHRASE["60m"];
+        const reusable = !!($("slPairReusable") && $("slPairReusable").checked);
+        const tail = reusable ? " It keeps working until then." : " It works once.";
+        slHint("Send pair " + result + " to the Cortex app in Slack. Valid " + phrase + "." + tail, false);
+      }).catch(() => slHint("Could not start pairing.", true));
+    });
+
+    $("slTest")?.addEventListener("click", () => {
+      callBridge(["testSlackMessage"], []).then((result) => {
+        if (result === "queued") showToast("Test message queued");
+        else if (result === "unpaired") showToast("Pair Slack first.");
+        else if (result === "!no-subscription") showToast("Slack needs a Cortex subscription.");
+        else showToast("Could not send the test message.");
+      }).catch(() => showToast("Could not send the test message."));
+    });
+
+    $("slUnpair")?.addEventListener("click", () => {
+      callBridge(["unpairSlack"], []).then((result) => {
+        if (result !== "ok") { showToast("Could not unpair."); return; }
+        slSetPairCode("");
+        showToast("Unpaired");
+        loadSlack();
+      }).catch(() => slHint("Could not unpair.", true));
+    });
+
+    $("slForget")?.addEventListener("click", () => {
+      callBridge(["forgetSlackApp"], []).then((result) => {
+        if (result !== "ok") { showToast("Could not remove the app."); return; }
+        slSetPairCode("");
+        showToast("Slack app removed");
+        loadSlack();
+      }).catch(() => slHint("Could not remove the app.", true));
     });
 
     /* ── Nav search ── */

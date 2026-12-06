@@ -740,6 +740,12 @@ class CortexMainWindow(QMainWindow):
     # caption, base64 image, mime. A picture is a second payload shape, so it
     # gets its own signal rather than a tuple smuggled through the text one.
     _telegram_image_ready = pyqtSignal(str, str, str)
+    # The same four hops for Slack, so each reply goes back to the channel
+    # that asked.
+    _slack_prompt_ready = pyqtSignal(str)
+    _slack_screenshot_ready = pyqtSignal()
+    _slack_answer_ready = pyqtSignal(str, str)
+    _slack_image_ready = pyqtSignal(str, str, str)
     # (reason, message) the server signed this device out, e.g. the account
     # signed in on a third device. Raised on whichever thread made the API
     # call, so it crosses to the GUI thread as a signal.
@@ -2917,8 +2923,8 @@ class CortexMainWindow(QMainWindow):
             # Permission gate: agent → chat UI shows card; user response → agent continues
             self._ai_agent.permission_requested.connect(self._ai_chat._on_permission_request)
             self._ai_chat.permission_decided.connect(self._ai_agent.on_permission_respond)
-            # Auto-approval toggle in chat toolbar → backend permission behavior
-            self._ai_chat.always_allow_changed.connect(self._ai_agent.set_always_allowed)
+            # No always_allow_changed wiring here: cards call grant_always(class),
+            # and set_always_allowed(True) would also grant the other class.
             # Refresh editor when user accepts an AI edit in chat panel
             self._ai_chat.edit_accepted.connect(self._on_accept_file_edit)
         
@@ -2982,6 +2988,7 @@ class CortexMainWindow(QMainWindow):
         # in native chat (the shipped mode) those are skipped, and subscribing to run signals
         # is the whole feature. Same trap that made the skill indicator never fire.
         self._init_telegram_notifications()
+        self._init_slack_notifications()
 
         # Interactive questions from agent to user
         # user_question_requested is handled by native_chat_bridge → signals.question → chat_panel.on_question
@@ -9431,12 +9438,11 @@ class CortexMainWindow(QMainWindow):
         self._telegram_busy = False
         # Prompts queued from the phone while that run was going must not fire
         # now: Stop means stop. They are dropped, and the phone is told why.
-        monitor = getattr(self, "_telegram_monitor", None)
-        if monitor is not None:
+        for monitor in self._remote_monitors():
             try:
                 monitor.drop_queued_prompts()
             except Exception as exc:
-                log.warning(f"[Telegram] Could not drop queued prompts: {exc}")
+                log.warning(f"[{monitor.CHANNEL}] Could not drop queued prompts: {exc}")
     
     def _on_toggle_autogen(self):
         """Toggle AutoGen multi-agent mode.
@@ -9743,7 +9749,7 @@ class CortexMainWindow(QMainWindow):
         box.setIcon(QMessageBox.Icon.Question)
         box.setText(f"Stop always allowing the AI in {name}?")
         box.setInformativeText(
-            "The AI edits files and runs commands here without asking, also after a "
+            "The AI may edit files and run commands here without asking, also after a "
             "restart. Turn this off and it asks again, starting with the next change.")
         off = box.addButton("Turn off", QMessageBox.ButtonRole.AcceptRole)
         box.addButton("Keep", QMessageBox.ButtonRole.RejectRole)
@@ -11194,7 +11200,26 @@ class CortexMainWindow(QMainWindow):
         Args:
             mode: One of 'build', 'explore', 'debug', 'plan'
         """
-        self._ai_agent.set_mode(mode)
+        # CortexAgentBridge has no set_mode(); the old call raised AttributeError
+        # inside the Qt slot, so every menu pick silently did nothing. Route through
+        # the same handler the chat panel's mode selector uses, mapping these labels
+        # onto the three modes the bridge actually enforces.
+        aliases = {
+            'build': 'Agent',    # build and debug both act on the project
+            'debug': 'Agent',
+            'explore': 'Ask',    # read-only, the same contract as Ask
+            'plan': 'Plan',
+            'agent': 'Agent',
+            'ask': 'Ask',
+        }
+        resolved = aliases.get(str(mode).lower())
+        if resolved is None:
+            log.warning(f"[MainWindow] Unknown agent mode ignored: {mode!r}")
+            return
+        self._on_mode_changed(resolved)
+        input_area = getattr(getattr(self, '_ai_chat', None), 'input_area', None)
+        if input_area is not None and hasattr(input_area, 'set_mode_display'):
+            input_area.set_mode_display(resolved)   # no emit, so no second toast
         mode_names = {
             'build': '🏗️ Build',
             'explore': '🔍 Explore', 
@@ -11397,18 +11422,77 @@ class CortexMainWindow(QMainWindow):
         monitor.ensure_inbound()
         log.info("[Telegram] Run notifications wired")
 
+    def _init_slack_notifications(self) -> None:
+        """Wire the Slack monitor like Telegram's.
+
+        Busy state, the run start hook and the queue flush are shared, because
+        there is one agent. Prompts, pictures, answers and screenshots come back
+        on Slack's own signals, connected to bound methods so Qt queues them
+        onto the GUI thread.
+        """
+        try:
+            from src.services.slack_monitor import get_slack_monitor
+            monitor = get_slack_monitor()
+        except Exception as exc:
+            log.warning(f"[Slack] Notifications unavailable: {exc}")
+            return
+
+        self._slack_monitor = monitor
+        self._slack_prompt_ready.connect(self._on_telegram_prompt)
+        monitor.set_prompt_handler(self._slack_prompt_ready.emit,
+                                   is_busy=self._telegram_run_in_flight)
+        self._slack_screenshot_ready.connect(self._on_slack_screenshot)
+        monitor.set_screenshot_handler(self._slack_screenshot_ready.emit)
+        self._slack_image_ready.connect(self._on_telegram_image)
+        monitor.set_image_handler(self._slack_image_ready.emit,
+                                  vision_ok=self._telegram_vision_ok)
+        self._slack_answer_ready.connect(self._on_slack_answer)
+        monitor.set_answer_handler(self._slack_answer_ready.emit)
+        connections = (
+            (self._ai_chat.question_answered, monitor.on_question_answered),
+            (self._ai_agent.exploreFile, monitor.on_explore_file),
+            (self._ai_agent.tool_activity, monitor.on_tool_activity),
+            (self._ai_agent.thinking_started, lambda: monitor.on_thinking(True)),
+            (self._ai_agent.thinking_stopped, lambda: monitor.on_thinking(False)),
+            (self._ai_agent.task_progress_update, monitor.on_task_progress),
+            (self._ai_agent.context_budget_update, monitor.on_context_budget),
+            (self._ai_agent.agent_status_update, monitor.on_agent_status),
+            (self._ai_agent.user_question_requested, monitor.on_question),
+            (self._ai_agent.permission_requested, monitor.on_permission_requested),
+            (self._ai_agent.response_complete, monitor.on_finished),
+            (self._ai_agent.request_error, monitor.on_error),
+        )
+        for signal, slot in connections:
+            try:
+                signal.connect(slot)
+            except Exception as exc:
+                log.debug(f"[Slack] Could not connect {signal}: {exc}")
+
+        monitor.ensure_running()
+        monitor.ensure_inbound()
+        log.info("[Slack] Run notifications wired")
+
+    def _remote_monitors(self) -> list:
+        """The channel monitors that were wired, Telegram first."""
+        return [m for m in (getattr(self, "_telegram_monitor", None),
+                            getattr(self, "_slack_monitor", None)) if m is not None]
+
     def _on_telegram_answer(self, question_id: str, answer: str) -> None:
         """A question answered from the paired chat: settle the card here."""
+        self._apply_remote_answer(getattr(self, "_telegram_monitor", None), question_id, answer)
+
+    def _on_slack_answer(self, question_id: str, answer: str) -> None:
+        self._apply_remote_answer(getattr(self, "_slack_monitor", None), question_id, answer)
+
+    def _apply_remote_answer(self, monitor, question_id: str, answer: str) -> None:
         ok = False
         try:
             ok = self._ai_chat.answer_question_from_remote(question_id, answer)
         except Exception as exc:
-            log.warning(f"[Telegram] Could not apply an answer: {exc}")
-        if not ok:
-            monitor = getattr(self, "_telegram_monitor", None)
-            if monitor is not None:
-                monitor.on_question_closed(
-                    question_id, "Closed: this question was already answered in Cortex.")
+            log.warning(f"[Remote] Could not apply an answer: {exc}")
+        if not ok and monitor is not None:
+            monitor.on_question_closed(
+                question_id, "Closed: this question was already answered in Cortex.")
 
     def _on_telegram_run_started(self) -> None:
         """Read the project name when the run starts, not when we wired this.
@@ -11422,8 +11506,7 @@ class CortexMainWindow(QMainWindow):
             root = self._project_manager.root
         except Exception:
             root = ""
-        monitor = getattr(self, "_telegram_monitor", None)
-        if monitor is not None:
+        for monitor in self._remote_monitors():
             monitor.on_request_started(os.path.basename(root or ""))
 
     def _on_telegram_run_ended(self, *_args) -> None:
@@ -11435,32 +11518,35 @@ class CortexMainWindow(QMainWindow):
         QTimer.singleShot(0, self._flush_telegram_queue)
 
     def _flush_telegram_queue(self) -> None:
-        """Run the oldest prompt that waited behind a run, one per turn."""
-        monitor = getattr(self, "_telegram_monitor", None)
-        if monitor is None:
-            return
+        """Run one prompt that waited behind a run, Telegram's queue first."""
+        for monitor in self._remote_monitors():
+            if self._flush_remote_queue(monitor):
+                return
+
+    def _flush_remote_queue(self, monitor) -> bool:
+        """Deliver the oldest queued prompt of one channel. True if one went."""
         try:
             if not monitor.inbound_allowed():
                 # Prompts were switched off, or the chat was unpaired, while
                 # this one waited. Silence, exactly like an unpaired stranger.
                 monitor.clear_queued_prompts()
-                return
+                return False
         except Exception as exc:
-            log.warning(f"[Telegram] Could not read the inbound setting: {exc}")
-            return
+            log.warning(f"[{monitor.CHANNEL}] Could not read the inbound setting: {exc}")
+            return False
         if self._telegram_run_in_flight():
             # Still busy: the next run end flushes again.
-            return
+            return False
         try:
             item = monitor.pop_queued_prompt()
         except Exception as exc:
-            log.warning(f"[Telegram] Could not read the prompt queue: {exc}")
-            return
+            log.warning(f"[{monitor.CHANNEL}] Could not read the prompt queue: {exc}")
+            return False
         if not item:
-            return
+            return False
         _chat_id, body, _message_id = item
-        log.info(f"[Telegram] Running a queued prompt ({len(body)} chars)")
-        self._deliver_telegram_prompt(body)
+        log.info(f"[{monitor.CHANNEL}] Running a queued prompt ({len(body)} chars)")
+        return self._deliver_telegram_prompt(body)
 
     def _telegram_run_in_flight(self) -> bool:
         """Is a run actually going, so a phone prompt must wait?
@@ -11511,8 +11597,13 @@ class CortexMainWindow(QMainWindow):
 
     def _on_telegram_screenshot(self) -> None:
         """Take the picture a phone asked for and send it. GUI thread."""
+        self._send_remote_screenshot(getattr(self, "_telegram_monitor", None))
+
+    def _on_slack_screenshot(self) -> None:
+        self._send_remote_screenshot(getattr(self, "_slack_monitor", None))
+
+    def _send_remote_screenshot(self, monitor) -> None:
         from src.services.screen_capture import capture_window
-        monitor = getattr(self, "_telegram_monitor", None)
         if monitor is None:
             return
         path, error = capture_window(self)
@@ -11803,10 +11894,9 @@ class CortexMainWindow(QMainWindow):
             if _sb is not None:
                 _sb._ai_active = False
 # Catch up when the watcher saw something OR the agent wrote to disk. Gating on
-# _pending_tree_refresh alone missed the common case: QFileSystemWatcher isn't
-# recursive, so a scaffolded tree fires only for the watched dir (unreliable on
-# Windows; 27 events, ZERO refreshes on 2026-08-20). Compare session_mutation_count
-# so refresh only on THIS run's writes.
+# _pending_tree_refresh alone missed the common case: QFileSystemWatcher isn't recursive,
+# so a scaffolded tree fires only for the watched dir (unreliable on Windows; 27 events,
+# ZERO refreshes on 2026-08-20). Compare session_mutation_count so refresh on this run.
                 _new_muts = False
                 try:
                     _agent_b = getattr(self, '_ai_agent', None)

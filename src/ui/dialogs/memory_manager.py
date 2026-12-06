@@ -1875,6 +1875,143 @@ scope: project
             log.warning(f"[MemoryManager] forgetTelegramBot failed: {exc}")
             return "error"
 
+    # Slack: same page shape as Telegram, two tokens instead of one.
+
+    @pyqtSlot(result=str)
+    def getSlackSettings(self) -> str:
+        """Everything the Slack page needs, except the tokens themselves."""
+        try:
+            from src.services import slack_config as sc
+            cfg = sc.load()
+            tokens = sc.token_state()
+            return json.dumps({
+                "enabled": cfg.enabled,
+                "paired": bool(cfg.chat_id),
+                "hasToken": tokens["bot"] and tokens["app"],
+                "hasBotToken": tokens["bot"],
+                "hasAppToken": tokens["app"],
+                "subscribed": self._telegram_subscribed(),
+                "signedIn": self._signed_in(),
+                "events": sorted(cfg.events),
+                "quietEnabled": cfg.quiet_enabled,
+                "quietStart": cfg.quiet_start,
+                "quietEnd": cfg.quiet_end,
+                "pairExpiry": cfg.pair_expiry,
+                "pairReusable": cfg.pair_reusable,
+                "pairExpiryOptions": list(sc.PAIR_EXPIRY_OPTIONS),
+                "inbound": cfg.inbound_enabled,
+                "summaryEnabled": cfg.summary_enabled,
+                "summaryMaxChars": cfg.summary_max_chars,
+            })
+        except Exception as exc:
+            log.warning(f"[MemoryManager] getSlackSettings failed: {exc}")
+            return "{}"
+
+    @pyqtSlot()
+    def openSlackCreateApp(self) -> None:
+        """Open Slack's create-app page with the manifest filled in.
+
+        Not openExternal: that logs the URL, and this one is a long manifest.
+        """
+        try:
+            from PyQt6.QtCore import QUrl
+
+            from src.services import slack_config as sc
+            QDesktopServices.openUrl(QUrl(sc.create_app_url()))
+            log.info("[MemoryManager] Opened Slack create-app page")
+        except Exception as exc:
+            log.warning(f"[MemoryManager] openSlackCreateApp failed: {exc}")
+
+    @pyqtSlot(str, str, result=str)
+    def saveSlackTokens(self, bot: str, app: str) -> str:
+        """Store whichever tokens were given. ok / bad-bot / bad-app / error."""
+        try:
+            from src.services import slack_config as sc
+            from src.services.slack_monitor import get_slack_monitor
+            result = sc.set_tokens(bot or "", app or "")
+            self._drop_cached_transport(get_slack_monitor)
+            return result
+        except Exception as exc:
+            log.warning(f"[MemoryManager] saveSlackTokens failed: {exc}")
+            return "error"
+
+    @pyqtSlot(str, result=str)
+    def saveSlackSettings(self, payload: str) -> str:
+        """Persist the Slack page's switches. Same partial-key rules as Telegram."""
+        try:
+            from src.services import slack_config as sc
+            data = json.loads(payload or "{}")
+            sc.set_enabled(bool(data.get("enabled")))
+            sc.set_events(data.get("events") or [])
+            sc.set_quiet_hours(
+                bool(data.get("quietEnabled")),
+                str(data.get("quietStart") or ""),
+                str(data.get("quietEnd") or ""),
+            )
+            if "pairExpiry" in data or "pairReusable" in data:
+                sc.set_pairing(str(data.get("pairExpiry") or ""), bool(data.get("pairReusable")))
+            if "inbound" in data:
+                enabled = bool(data.get("inbound"))
+                sc.set_inbound(enabled)
+                if enabled:
+                    try:
+                        from src.services.slack_monitor import get_slack_monitor
+                        get_slack_monitor().ensure_inbound()
+                    except Exception as exc:
+                        log.debug(f"[MemoryManager] Slack listener not started: {exc}")
+            if "summaryEnabled" in data:
+                sc.set_summary(bool(data.get("summaryEnabled")))
+            return "ok"
+        except Exception as exc:
+            log.warning(f"[MemoryManager] saveSlackSettings failed: {exc}")
+            return "error"
+
+    @pyqtSlot(result=str)
+    def startSlackPairing(self) -> str:
+        """A pairing code, or the same ``!`` refusal markers as Telegram."""
+        try:
+            from src.services.slack_monitor import get_slack_monitor
+            return get_slack_monitor().begin_pairing() or ""
+        except Exception as exc:
+            log.warning(f"[MemoryManager] startSlackPairing failed: {exc}")
+            return ""
+
+    @pyqtSlot(result=str)
+    def testSlackMessage(self) -> str:
+        """Queue a test message to the paired Slack DM."""
+        try:
+            from src.services.slack_monitor import get_slack_monitor
+            monitor = get_slack_monitor()
+            if not monitor.has_chat():
+                return "unpaired"
+            if not self._telegram_subscribed():
+                return "!no-subscription"
+            monitor.send_test()
+            return "queued"
+        except Exception as exc:
+            log.warning(f"[MemoryManager] testSlackMessage failed: {exc}")
+            return "error"
+
+    @pyqtSlot(result=str)
+    def unpairSlack(self) -> str:
+        """Revoke the pairing. Tokens stay, so re-pairing is one click."""
+        try:
+            from src.services.slack_monitor import get_slack_monitor
+            return "ok" if get_slack_monitor().revoke_pairing() else "error"
+        except Exception as exc:
+            log.warning(f"[MemoryManager] unpairSlack failed: {exc}")
+            return "error"
+
+    @pyqtSlot(result=str)
+    def forgetSlackApp(self) -> str:
+        """Revoke the pairing and delete both tokens."""
+        try:
+            from src.services.slack_monitor import get_slack_monitor
+            return "ok" if get_slack_monitor().revoke_pairing(forget_token=True) else "error"
+        except Exception as exc:
+            log.warning(f"[MemoryManager] forgetSlackApp failed: {exc}")
+            return "error"
+
     @pyqtSlot(result=str)
     def getSettings(self) -> str:
         """Return ALL settings from ALL sections as nested JSON dict.

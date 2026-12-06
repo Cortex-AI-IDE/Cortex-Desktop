@@ -77,7 +77,7 @@ class KeyManager:
     # Secrets read through get_key() that are not model providers. They are
     # stored under the same "<name>_api_key" name as a provider, so a reset
     # has to clear them too.
-    EXTRA_KEY_NAMES = ("telegram", "serpapi", "brave")
+    EXTRA_KEY_NAMES = ("telegram", "slack_bot", "slack_app", "serpapi", "brave")
     
     def __init__(self):
         self._config_dir = self._resolve_config_dir()

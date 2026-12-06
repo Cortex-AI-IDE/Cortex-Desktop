@@ -3404,14 +3404,16 @@ html[data-theme="light"] .theme-notification-restart:hover {
    controls. Native styling greys the text barely at all, which leaves a
    disabled switch looking pressable; this matches the dependent rows, which
    already dim when their parent switch is off. */
-.settings-section[data-section="telegram"] :disabled {
+.settings-section[data-section="telegram"] :disabled,
+.settings-section[data-section="slack"] :disabled {
     opacity: .45;
     cursor: not-allowed
 }
 
 /* Five cards is more breathing room than sixteen settings rows need at the
    shared 16px gap, which read as one continuous column. */
-.settings-section[data-section="telegram"] .settings-card {
+.settings-section[data-section="telegram"] .settings-card,
+.settings-section[data-section="slack"] .settings-card {
     margin-bottom: 20px
 }
 
@@ -3419,7 +3421,8 @@ html[data-theme="light"] .theme-notification-restart:hover {
    three-line helper paragraph run up against it, so the control read as
    detached from the label it belonged to. A two-column grid gives the text a
    hard stop and puts every control on one shared right edge. */
-.settings-section[data-section="telegram"] .setting-row {
+.settings-section[data-section="telegram"] .setting-row,
+.settings-section[data-section="slack"] .setting-row {
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
@@ -3427,23 +3430,27 @@ html[data-theme="light"] .theme-notification-restart:hover {
     row-gap: 6px
 }
 
-.settings-section[data-section="telegram"] .setting-info p {
+.settings-section[data-section="telegram"] .setting-info p,
+.settings-section[data-section="slack"] .setting-info p {
     max-width: 58ch
 }
 
-.settings-section[data-section="telegram"] .setting-control {
+.settings-section[data-section="telegram"] .setting-control,
+.settings-section[data-section="slack"] .setting-control {
     justify-self: end
 }
 
 /* Below the point where a label and a 300px control cannot share a line, the
    control drops under its label instead of squeezing the text into a column. */
 @media (max-width: 720px) {
-    .settings-section[data-section="telegram"] .setting-row {
+    .settings-section[data-section="telegram"] .setting-row,
+    .settings-section[data-section="slack"] .setting-row {
         grid-template-columns: minmax(0, 1fr);
         row-gap: 10px
     }
 
-    .settings-section[data-section="telegram"] .setting-row > :last-child {
+    .settings-section[data-section="telegram"] .setting-row > :last-child,
+    .settings-section[data-section="slack"] .setting-row > :last-child {
         justify-self: start
     }
 }
@@ -3470,7 +3477,10 @@ html[data-theme="light"] .theme-notification-restart:hover {
 
 .tg-token-saved[hidden],
 .tg-token-edit[hidden],
-.tg-token-saved [hidden] {
+.tg-token-saved [hidden],
+.tg-token-edit [hidden],
+#slTokenActions[hidden],
+#slTokenActions [hidden] {
     display: none
 }
 
@@ -3504,17 +3514,20 @@ html[data-theme="light"] .theme-notification-restart:hover {
 /* A switch that only means anything while another switch is on. Indented and
    quieter, and made inert by the script while the parent is off, so it cannot
    be flipped into a state nothing reads. */
-.settings-section[data-section="telegram"] .tg-sub {
+.settings-section[data-section="telegram"] .tg-sub,
+.settings-section[data-section="slack"] .tg-sub {
     padding-left: 20px;
     border-left: 1px solid var(--row-line)
 }
 
-.settings-section[data-section="telegram"] .tg-sub .setting-info label {
+.settings-section[data-section="telegram"] .tg-sub .setting-info label,
+.settings-section[data-section="slack"] .tg-sub .setting-info label {
     font-weight: 400;
     color: color-mix(in oklab, var(--text) 80%, var(--muted))
 }
 
-.settings-section[data-section="telegram"] .setting-row.is-off {
+.settings-section[data-section="telegram"] .setting-row.is-off,
+.settings-section[data-section="slack"] .setting-row.is-off {
     opacity: .5
 }
 
@@ -3669,7 +3682,8 @@ html[data-theme="light"] .tg-time .setting-input {
 
 /* A token is a machine string: monospace and tight tracking, so a paste can be
    checked by eye instead of guessed at. */
-#tgToken {
+#tgToken,
+.sl-token-input {
     font-family: var(--font-mono);
     font-size: 12.5px;
     letter-spacing: .02em;
@@ -3739,3 +3753,35 @@ html[data-theme="light"] .tg-time .setting-input {
         transform: none
     }
 }
+
+/* Slack: the Create-app steps sit under their button, numbered because the
+   order matters (install before copying the bot token). */
+.sl-howto {
+    margin: 4px 0 0;
+    padding: 0 0 0 20px;
+    color: var(--text-secondary, var(--muted));
+    font-size: 12.5px;
+    line-height: 1.6
+}
+
+.sl-howto li {
+    margin: 4px 0
+}
+
+.sl-howto code,
+.sl-footnote code {
+    font-family: var(--font-mono);
+    font-size: 11.5px
+}
+
+.sl-footnote {
+    margin: 10px 0 0;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.5
+}
+
+#slTokenActions .setting-control {
+    gap: 8px
+}
+

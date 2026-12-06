@@ -308,6 +308,14 @@ INBOUND_MEDIA_REPLY = (
     "video are not read. Send the request as text."
 )
 
+UNKNOWN_COMMAND_REPLY = "Unknown command. Send plain text to run it as a prompt, or /help."
+PAIR_EXPIRED_REPLY = (
+    "That pairing code is not valid any more. Press Show code in Cortex for a new one."
+)
+APPROVAL_FOOTER = "Approve or reject in Cortex. Approvals cannot be given from Telegram."
+ANSWERED_REMOTE = "from Telegram"
+PHOTO_REFUSED_REASON = "Telegram refused the image"
+
 # request_started is emitted a few milliseconds before chat() marks the turn
 # active, so a "busy" flag younger than this is trusted even when the agent
 # reports no run yet. Anything older must be backed by a real run.
@@ -1285,17 +1293,51 @@ class RunState:
 # Monitor
 
 
+class _ChannelLog:
+    """The module logger, with the "[Telegram]" prefix renamed for another
+    channel, so a Slack run never logs as Telegram."""
+
+    def __init__(self, channel: str) -> None:
+        self._prefix = f"[{channel}]"
+
+    def _fix(self, msg):
+        if self._prefix != "[Telegram]" and isinstance(msg, str) and msg.startswith("[Telegram]"):
+            return self._prefix + msg[len("[Telegram]"):]
+        return msg
+
+    def debug(self, msg, *args):
+        log.debug(self._fix(msg), *args)
+
+    def info(self, msg, *args):
+        log.info(self._fix(msg), *args)
+
+    def warning(self, msg, *args):
+        log.warning(self._fix(msg), *args)
+
+    def error(self, msg, *args):
+        log.error(self._fix(msg), *args)
+
+
 class TelegramMonitor:
     """Owns the queue, the worker thread and the live message.
 
     ``config_loader`` and ``clock`` are injectable so tests can drive a whole
     run without settings on disk and without sleeping.
+
+    Another channel (Slack) subclasses this: it supplies its own client with
+    the same methods and Telegram-shaped updates, its config module, and the
+    user-facing texts that name the channel or a /command.
     """
+
+    CHANNEL = "Telegram"
+    CONFIG = telegram_config
+    # Constant name -> text, for messages that differ on another channel.
+    TEXTS: dict = {}
 
     def __init__(
         self,
         client: Optional[TelegramClient] = None,
-        config_loader: Callable[[], "telegram_config.TelegramConfig"] = telegram_config.load,
+        config_loader: Optional[Callable[[], "telegram_config.TelegramConfig"]] = None,
         clock: Callable[[], float] = time.monotonic,
         wall_clock: Callable[[], datetime] = datetime.now,
         on_paired: Optional[Callable[[str], None]] = None,
@@ -1316,7 +1358,9 @@ class TelegramMonitor:
         self._lock = threading.Lock()
         self._client = client
         self._client_probe = 0.0
-        self._config_loader = config_loader
+        self._config_loader = config_loader or self.CONFIG.load
+        self._log = _ChannelLog(self.CHANNEL)
+        self._thread_prefix = self.CHANNEL.lower()
         self._clock = clock
         self._wall_clock = wall_clock
         self._on_paired = on_paired
@@ -1379,6 +1423,14 @@ class TelegramMonitor:
     def pairing(self) -> PairingManager:
         return self._pairing
 
+    def _text(self, name: str) -> str:
+        """A user-facing text, this channel's version when it has one."""
+        return self.TEXTS.get(name) or globals()[name]
+
+    def _build_client(self, token: str):
+        """The API client for a saved token. Another channel overrides this."""
+        return TelegramClient(UrllibTransport(token))
+
     def has_chat(self) -> bool:
         """True once a chat has paired. Cheap: settings only, no network."""
         try:
@@ -1403,7 +1455,7 @@ class TelegramMonitor:
         try:
             verdict = bool(self._is_subscribed())
         except Exception as e:
-            log.error("[Telegram] Subscription check failed: %s", type(e).__name__)
+            self._log.error("[Telegram] Subscription check failed: %s", type(e).__name__)
             verdict = False
         was = self._entitled_verdict
         self._entitled_verdict = verdict
@@ -1411,9 +1463,9 @@ class TelegramMonitor:
         # Log the transitions only. This runs on every send, poll and prompt, so
         # an unconditional line would fill the log during a normal session.
         if not verdict and was is not False:
-            log.info("[Telegram] Frozen: the subscription is not active")
+            self._log.info("[Telegram] Frozen: the subscription is not active")
         elif verdict and was is False:
-            log.info("[Telegram] Resumed: the subscription is active again")
+            self._log.info("[Telegram] Resumed: the subscription is active again")
         return verdict
 
     def _ensure_client(self) -> Optional[TelegramClient]:
@@ -1430,13 +1482,13 @@ class TelegramMonitor:
         if now - self._client_probe < 30.0:
             return None
         self._client_probe = now
-        token = telegram_config.get_token()
+        token = self.CONFIG.get_token()
         if not token:
             return None
         try:
-            self._client = TelegramClient(UrllibTransport(token))
+            self._client = self._build_client(token)
         except Exception as e:
-            log.error("[Telegram] Could not build transport: %s", type(e).__name__)
+            self._log.error("[Telegram] Could not build transport: %s", type(e).__name__)
             return None
         return self._client
 
@@ -1455,7 +1507,7 @@ class TelegramMonitor:
         if self._worker and self._worker.is_alive():
             return
         self._stop.clear()
-        self._worker = threading.Thread(target=self._run_worker, name="telegram-notify", daemon=True)
+        self._worker = threading.Thread(target=self._run_worker, name=f"{self._thread_prefix}-notify", daemon=True)
         self._worker.start()
 
     def stop(self, timeout: float = 2.0) -> None:
@@ -1491,13 +1543,13 @@ class TelegramMonitor:
         # A prompt waiting for a run must not outlive the pairing it came from.
         self.clear_queued_prompts()
         try:
-            telegram_config.set_chat_id("")
-            telegram_config.set_enabled(False)
+            self.CONFIG.set_chat_id("")
+            self.CONFIG.set_enabled(False)
             if forget_token:
-                telegram_config.clear_token()
+                self.CONFIG.clear_token()
             return True
         except Exception as e:
-            log.error("[Telegram] Could not save the unpair: %s", type(e).__name__)
+            self._log.error("[Telegram] Could not save the unpair: %s", type(e).__name__)
             return False
 
     def _discard_queue(self) -> int:
@@ -1509,7 +1561,7 @@ class TelegramMonitor:
             except queue.Empty:
                 return dropped
             except Exception as e:
-                log.debug("[Telegram] Queue drain stopped: %s", type(e).__name__)
+                self._log.debug("[Telegram] Queue drain stopped: %s", type(e).__name__)
                 return dropped
             dropped += 1
 
@@ -1527,10 +1579,10 @@ class TelegramMonitor:
                 # The queue itself is broken, not just full. Losing a
                 # notification is survivable; the caller is a Qt signal slot
                 # in the GUI thread and must not see an exception.
-                log.debug("[Telegram] Drop-oldest failed: %s", type(e).__name__)
+                self._log.debug("[Telegram] Drop-oldest failed: %s", type(e).__name__)
             self.stats["dropped"] += 1
         except Exception as e:
-            log.debug("[Telegram] Enqueue failed: %s", type(e).__name__)
+            self._log.debug("[Telegram] Enqueue failed: %s", type(e).__name__)
             self.stats["dropped"] += 1
 
 # GUI slots build a tiny dict and nothing else: no str(), json.loads() or regex
@@ -1602,14 +1654,14 @@ class TelegramMonitor:
         """
 
         def _fail(reason: str) -> dict:
-            log.warning("[Telegram] Photo not sent: %s", reason)
+            self._log.warning("[Telegram] Photo not sent: %s", reason)
             return {"ok": False, "message_id": None, "reason": reason}
 
         # Cheapest refusal first. The subscription is checked before the file
         # is opened, so a lapsed account never spends a 10 MB read (or an
         # upload) on a picture that cannot leave.
         if not self._entitled():
-            return _fail(SUB_REQUIRED_REASON)
+            return _fail(self._text("SUB_REQUIRED_REASON"))
         if not path:
             return _fail("no file was given")
         name = os.path.basename(str(path))
@@ -1652,7 +1704,7 @@ class TelegramMonitor:
         # The bytes are read on the caller's thread (a local file, bounded) and
         # only the network part is offloaded, so a stalled upload is the only
         # thing that can be late.
-        worker = threading.Thread(target=_send, name="telegram-photo", daemon=True)
+        worker = threading.Thread(target=_send, name=f"{self._thread_prefix}-photo", daemon=True)
         worker.start()
         worker.join(timeout=max(1.0, float(timeout)))
         if worker.is_alive():
@@ -1661,9 +1713,9 @@ class TelegramMonitor:
             return _fail(str(outcome["error"]))
         message_id = outcome.get("message_id")
         if message_id is None:
-            return _fail("Telegram refused the image")
+            return _fail(self._text("PHOTO_REFUSED_REASON"))
         self.stats["sent"] = self.stats.get("sent", 0) + 1
-        log.info("[Telegram] Photo sent (%s, %.0f KB)", name, len(data) / 1024.0)
+        self._log.info("[Telegram] Photo sent (%s, %.0f KB)", name, len(data) / 1024.0)
         return {"ok": True, "message_id": message_id, "reason": ""}
 
 # pairing
@@ -1678,7 +1730,7 @@ class TelegramMonitor:
             cfg = self._config_loader()
             return cfg.pair_ttl_s, cfg.pair_reusable
         except Exception as e:
-            log.error("[Telegram] Could not read the pairing policy: %s", type(e).__name__)
+            self._log.error("[Telegram] Could not read the pairing policy: %s", type(e).__name__)
             return PAIR_TTL_S, False
 
     def _pairing_thread_live(self) -> bool:
@@ -1704,7 +1756,7 @@ class TelegramMonitor:
         stop_event = threading.Event()
         self._pair_stop = stop_event
         self._pair_thread = threading.Thread(
-            target=self._poll_loop, args=(stop_event,), name="telegram-poll", daemon=True
+            target=self._poll_loop, args=(stop_event,), name=f"{self._thread_prefix}-poll", daemon=True
         )
         self._pair_thread.start()
         return True
@@ -1719,12 +1771,12 @@ class TelegramMonitor:
         for a lapsed account and would misreport "no token".
         """
         if not self._entitled():
-            log.info("[Telegram] Pairing refused: no active subscription")
+            self._log.info("[Telegram] Pairing refused: no active subscription")
             return PAIR_REFUSED_NO_SUBSCRIPTION
         if self._ensure_client() is None:
             return PAIR_REFUSED_NO_TOKEN
         if (self._safe_config().chat_id or "").strip():
-            log.info("[Telegram] Pairing refused: a chat is already paired")
+            self._log.info("[Telegram] Pairing refused: a chat is already paired")
             return PAIR_REFUSED_ALREADY_PAIRED
         ttl_s, reusable = self._pairing_policy()
         code = self._pairing.begin(ttl_s=ttl_s, reusable=reusable)
@@ -1732,7 +1784,7 @@ class TelegramMonitor:
         # The code itself never reaches the log. This line exists so the next
         # "it did nothing" report can be answered from the file instead of
         # guessed at: issued, then paired, or issued and never answered.
-        log.info("[Telegram] Pairing code issued (reusable=%s)", bool(reusable))
+        self._log.info("[Telegram] Pairing code issued (reusable=%s)", bool(reusable))
         return code
 
     def set_prompt_handler(
@@ -1771,7 +1823,7 @@ class TelegramMonitor:
                 reason = error or outcome.get("reason") or "unknown error"
                 self._reply(chat_id, f"Could not send the screenshot: {reason}.")
 
-        threading.Thread(target=_deliver, daemon=True, name="telegram-screenshot").start()
+        threading.Thread(target=_deliver, daemon=True, name=f"{self._thread_prefix}-screenshot").start()
 
     def set_answer_handler(
         self, handler: Optional[Callable[[str, str], None]]
@@ -1823,7 +1875,7 @@ class TelegramMonitor:
         try:
             return self._config_loader()
         except Exception as e:
-            log.error("[Telegram] Could not read settings: %s", type(e).__name__)
+            self._log.error("[Telegram] Could not read settings: %s", type(e).__name__)
             return telegram_config.TelegramConfig()
 
     def _poll_loop(self, stop_event: Optional[threading.Event] = None) -> None:
@@ -1868,7 +1920,7 @@ class TelegramMonitor:
                 try:
                     next_offset = int(update.get("update_id", 0)) + 1
                 except (TypeError, ValueError):
-                    log.warning("[Telegram] Update with no usable id, skipped")
+                    self._log.warning("[Telegram] Update with no usable id, skipped")
                     continue
                 offset = max(offset or 0, next_offset)
             paired = self._handle_pair_updates(updates)
@@ -1900,8 +1952,8 @@ class TelegramMonitor:
                 # one message.
                 if chat_id not in (None, "") and _PAIR_CMD_RE.match(text.strip()):
                     if self._client:
-                        self._client.send_text(str(chat_id), PAIR_GROUP_REFUSED)
-                    log.info("[Telegram] Refused a pairing attempt from a group chat")
+                        self._client.send_text(str(chat_id), self._text("PAIR_GROUP_REFUSED"))
+                    self._log.info("[Telegram] Refused a pairing attempt from a group chat")
                 continue
             if self._pairing.submit(text, chat_id, now):
                 # Remembered so the same update is not also offered to the
@@ -1913,10 +1965,10 @@ class TelegramMonitor:
                 # the channel, if any.
                 previous = (self._safe_config().chat_id or "").strip()
                 try:
-                    telegram_config.set_chat_id(paired_chat)
-                    telegram_config.set_enabled(True)
+                    self.CONFIG.set_chat_id(paired_chat)
+                    self.CONFIG.set_enabled(True)
                 except Exception as e:
-                    log.error("[Telegram] Could not save the paired chat: %s", type(e).__name__)
+                    self._log.error("[Telegram] Could not save the paired chat: %s", type(e).__name__)
                 if previous and not self._same_chat(paired_chat, previous):
                     # Moving the channel is allowed but never silent: the chat
                     # that just lost it is told, so a takeover cannot be
@@ -1925,28 +1977,32 @@ class TelegramMonitor:
                         try:
                             self._client.send_text(previous, PAIR_MOVED_NOTICE)
                         except Exception as e:
-                            log.error(
+                            self._log.error(
                                 "[Telegram] Could not notice the old chat: %s",
                                 type(e).__name__,
                             )
-                    log.info("[Telegram] The paired chat changed to another chat")
+                    self._log.info("[Telegram] The paired chat changed to another chat")
                 if self._client:
                     self._client.send_text(paired_chat, "Paired. Cortex will report runs here.")
-                log.info("[Telegram] Paired with a chat")
+                self._log.info("[Telegram] Paired with a chat")
                 if self._on_paired:
                     try:
                         self._on_paired(paired_chat)
                     except Exception as e:
-                        log.error("[Telegram] on_paired callback failed: %s", type(e).__name__)
+                        self._log.error("[Telegram] on_paired callback failed: %s", type(e).__name__)
                 return True
             # Silence is default, except while a code is outstanding from this desktop: the
             # owner typing it wrong must be told, or a typo looks like a dead bot.
             # answer_for_miss keeps strangers silent and answers bounded.
             reply = self._pairing.answer_for_miss(text, chat_id, now)
+            if reply == PAIR_WRONG_CODE:
+                reply = self._text("PAIR_WRONG_CODE")
+            elif reply == PAIR_NEEDS_PREFIX:
+                reply = self._text("PAIR_NEEDS_PREFIX")
             if reply:
                 if self._client:
                     self._client.send_text(str(chat_id), reply)
-                log.info("[Telegram] A pairing attempt did not match the pending code")
+                self._log.info("[Telegram] A pairing attempt did not match the pending code")
         return False
 
 # Inbound prompts may start a run or answer an agent question, but NEVER approve
@@ -2021,7 +2077,7 @@ class TelegramMonitor:
         if client is None:
             return False
         try:
-            return client.react(chat_id, int(message_id), emoji)
+            return client.react(chat_id, message_id, emoji)
         except Exception:
             return False
 
@@ -2033,7 +2089,7 @@ class TelegramMonitor:
         try:
             client.send_text(chat_id, text, reply_to=message_id)
         except Exception as e:
-            log.debug("[Telegram] Reply failed: %s", type(e).__name__)
+            self._log.debug("[Telegram] Reply failed: %s", type(e).__name__)
 
 # prompts that wait for a run
 
@@ -2049,8 +2105,8 @@ class TelegramMonitor:
                 return False
             self._queued_prompts.append((chat_id, body, message_id))
             waiting = len(self._queued_prompts)
-        self._reply(chat_id, INBOUND_QUEUED_REPLY.format(waiting=waiting), message_id)
-        log.info("[Telegram] Prompt queued behind the active run (%d waiting)", waiting)
+        self._reply(chat_id, self._text("INBOUND_QUEUED_REPLY").format(waiting=waiting), message_id)
+        self._log.info("[Telegram] Prompt queued behind the active run (%d waiting)", waiting)
         return True
 
     def queued_count(self) -> int:
@@ -2090,9 +2146,9 @@ class TelegramMonitor:
                 self._reply(chat_id, INBOUND_QUEUE_DROPPED_REPLY, message_id)
 
         threading.Thread(
-            target=_tell, name="telegram-queue-drop", daemon=True
+            target=_tell, name=f"{self._thread_prefix}-queue-drop", daemon=True
         ).start()
-        log.info("[Telegram] Dropped %d queued prompt(s)", len(dropped))
+        self._log.info("[Telegram] Dropped %d queued prompt(s)", len(dropped))
         return len(dropped)
 
     def inbound_allowed(self) -> bool:
@@ -2120,8 +2176,8 @@ class TelegramMonitor:
         if now - self._last_media_warn <= INBOUND_RATE_WINDOW_S:
             return
         self._last_media_warn = now
-        self._reply(chat_id, INBOUND_MEDIA_REPLY, message_id)
-        log.info("[Telegram] Refused a message with nothing readable in it")
+        self._reply(chat_id, self._text("INBOUND_MEDIA_REPLY"), message_id)
+        self._log.info("[Telegram] Refused a message with nothing readable in it")
 
     def _accept_photo(
         self,
@@ -2147,11 +2203,11 @@ class TelegramMonitor:
                 # A foreign callback. Failing closed is the safe direction: a
                 # picture the model cannot see is a wasted run and a wasted
                 # download.
-                log.error("[Telegram] Vision check raised %s", type(e).__name__)
+                self._log.error("[Telegram] Vision check raised %s", type(e).__name__)
                 allowed = False
             if not allowed:
                 self._reply(chat_id, INBOUND_NO_VISION_REPLY, message_id)
-                log.info("[Telegram] Refused a picture: the model cannot read images")
+                self._log.info("[Telegram] Refused a picture: the model cannot read images")
                 return False
         try:
             declared = int(photo.get("file_size") or 0)
@@ -2173,9 +2229,10 @@ class TelegramMonitor:
             self._reply(chat_id, INBOUND_PHOTO_FAILED, message_id)
             return False
         try:
-            self._on_image(caption, base64.b64encode(data).decode("ascii"), INBOUND_IMAGE_MIME)
+            mime = photo.get("mime_type") or INBOUND_IMAGE_MIME
+            self._on_image(caption, base64.b64encode(data).decode("ascii"), mime)
         except Exception as e:
-            log.error("[Telegram] Image handler failed: %s", type(e).__name__)
+            self._log.error("[Telegram] Image handler failed: %s", type(e).__name__)
             self._reply(chat_id, "Cortex could not take that picture.", message_id)
             return False
         return True
@@ -2221,7 +2278,7 @@ class TelegramMonitor:
             if now - self._last_stale_warn > INBOUND_RATE_WINDOW_S:
                 self._last_stale_warn = now
                 self._reply(chat_id, INBOUND_STALE_REPLY, message_id)
-            log.info("[Telegram] Dropped a voice note sent before this session")
+            self._log.info("[Telegram] Dropped a voice note sent before this session")
             return False
         try:
             seconds = int(voice.get("duration") or 0)
@@ -2235,7 +2292,7 @@ class TelegramMonitor:
                 ),
                 message_id,
             )
-            log.info("[Telegram] Refused a voice note: %ss is over the limit", seconds)
+            self._log.info("[Telegram] Refused a voice note: %ss is over the limit", seconds)
             return False
         try:
             declared = int(voice.get("file_size") or 0)
@@ -2266,7 +2323,7 @@ class TelegramMonitor:
         if self._voice_thread is not None and self._voice_thread.is_alive():
             return
         self._voice_thread = threading.Thread(
-            target=self._voice_loop, name="telegram-voice", daemon=True
+            target=self._voice_loop, name=f"{self._thread_prefix}-voice", daemon=True
         )
         self._voice_thread.start()
 
@@ -2278,7 +2335,7 @@ class TelegramMonitor:
                 self._take_voice(chat_id, message_id, file_id, message)
             except Exception as e:
                 # One unusable note must not stop every note after it.
-                log.error("[Telegram] Voice note failed: %s", type(e).__name__)
+                self._log.error("[Telegram] Voice note failed: %s", type(e).__name__)
             finally:
                 self._voice_queue.task_done()
 
@@ -2316,10 +2373,10 @@ class TelegramMonitor:
         try:
             config = self._config_loader()
         except Exception as e:
-            log.error("[Telegram] Config read failed for a voice note: %s",
+            self._log.error("[Telegram] Config read failed for a voice note: %s",
                       type(e).__name__)
             return
-        log.info("[Telegram] Voice note transcribed (%d chars)", len(text))
+        self._log.info("[Telegram] Voice note transcribed (%d chars)", len(text))
         self._handle_inbound_updates([voiced_update(message, text)], config)
 
     def _handle_inbound_updates(
@@ -2349,7 +2406,7 @@ class TelegramMonitor:
             # use me" is still a bot that answers. One log line per window, not a flood.
             if moment - self._last_sub_warn > INBOUND_RATE_WINDOW_S:
                 self._last_sub_warn = moment
-                log.info("[Telegram] Ignored prompts: no active subscription")
+                self._log.info("[Telegram] Ignored prompts: no active subscription")
             return 0
         accepted = 0
         for update in updates or []:
@@ -2368,7 +2425,7 @@ class TelegramMonitor:
             if not self._is_private_chat(message.get("chat")):
                 # The chat id matches, but in a group every member shares it,
                 # so any of them could drive the agent. Prompts stay one-to-one.
-                log.info("[Telegram] Ignored a prompt from a group chat")
+                self._log.info("[Telegram] Ignored a prompt from a group chat")
                 continue
             sender = message.get("from") or {}
             if sender.get("is_bot"):
@@ -2419,7 +2476,7 @@ class TelegramMonitor:
                 if moment - self._last_stale_warn > INBOUND_RATE_WINDOW_S:
                     self._last_stale_warn = moment
                     self._reply(paired, INBOUND_STALE_REPLY, message_id)
-                log.info("[Telegram] Dropped a prompt sent before this session")
+                self._log.info("[Telegram] Dropped a prompt sent before this session")
                 continue
             if not self._allow_rate(moment):
                 # One warning per window, so a flood cannot become a flood of
@@ -2451,7 +2508,7 @@ class TelegramMonitor:
                     paired,
                     INBOUND_BUSY_REPLY
                     if photo is not None
-                    else INBOUND_QUEUE_FULL_REPLY.format(limit=INBOUND_QUEUE_MAX),
+                    else self._text("INBOUND_QUEUE_FULL_REPLY").format(limit=INBOUND_QUEUE_MAX),
                     message_id,
                 )
                 continue
@@ -2461,7 +2518,7 @@ class TelegramMonitor:
                 accepted += 1
                 self.stats["prompts"] += 1
                 self._react(paired, message_id, CONFIRM_EMOJI)
-                log.info("[Telegram] Picture accepted from the paired chat")
+                self._log.info("[Telegram] Picture accepted from the paired chat")
                 continue
             handler = self._on_prompt
             if handler is None:
@@ -2472,13 +2529,13 @@ class TelegramMonitor:
             except Exception as e:
                 # The handler is foreign code (a Qt signal emit). A failure
                 # there must not take the poller down and lose later prompts.
-                log.error("[Telegram] Prompt handler failed: %s", type(e).__name__)
+                self._log.error("[Telegram] Prompt handler failed: %s", type(e).__name__)
                 self._reply(paired, "Cortex could not take that prompt.", message_id)
                 continue
             accepted += 1
             self.stats["prompts"] += 1
             self._react(paired, message_id, CONFIRM_EMOJI)
-            log.info("[Telegram] Prompt accepted from the paired chat (%d chars)", len(body))
+            self._log.info("[Telegram] Prompt accepted from the paired chat (%d chars)", len(body))
         return accepted
 
     def _take_screenshot(self, chat_id: str, message_id=None) -> None:
@@ -2487,7 +2544,7 @@ class TelegramMonitor:
             self._reply(chat_id, "Cortex is not ready to take a screenshot yet.", message_id)
             return
         handler()
-        log.info("[Telegram] Screenshot requested from the paired chat")
+        self._log.info("[Telegram] Screenshot requested from the paired chat")
 
     def _handle_inbound_command(self, chat_id: str, body: str, message_id=None) -> None:
         """The whole command surface: /start, /help, /status, /screenshot.
@@ -2498,7 +2555,7 @@ class TelegramMonitor:
         """
         command = (body.split() or [""])[0].split("@")[0].lower()
         if command in ("/start", "/help"):
-            self._reply(chat_id, INBOUND_HELP, message_id)
+            self._reply(chat_id, self._text("INBOUND_HELP"), message_id)
             return
         if command == "/screenshot":
             self._take_screenshot(chat_id, message_id)
@@ -2508,17 +2565,9 @@ class TelegramMonitor:
             self._reply(chat_id, self._status_text() if busy else "Cortex is idle.", message_id)
             return
         if command == "/pair":
-            self._reply(
-                chat_id,
-                "That pairing code is not valid any more. Press Show code in Cortex for a new one.",
-                message_id,
-            )
+            self._reply(chat_id, self._text("PAIR_EXPIRED_REPLY"), message_id)
             return
-        self._reply(
-            chat_id,
-            "Unknown command. Send plain text to run it as a prompt, or /help.",
-            message_id,
-        )
+        self._reply(chat_id, self._text("UNKNOWN_COMMAND_REPLY"), message_id)
 
 # worker
 
@@ -2527,7 +2576,7 @@ class TelegramMonitor:
             self._handle(event)
         except Exception as e:
             self.stats["failed"] += 1
-            log.error("[Telegram] Event %r failed: %s", (event or {}).get("kind"), type(e).__name__)
+            self._log.error("[Telegram] Event %r failed: %s", (event or {}).get("kind"), type(e).__name__)
 
     def drain(self, max_events: int = 500) -> int:
         """Process the queue synchronously, without the worker thread.
@@ -2772,7 +2821,7 @@ class TelegramMonitor:
             self._finish_plain(chat_id, status, config)
             return
         if self._quiet_now(config):
-            log.info("[Telegram] Quiet hours, dropping the finished message")
+            self._log.info("[Telegram] Quiet hours, dropping the finished message")
             return
 
         head = escape(status) + "\n\n" + chunks[0]
@@ -2859,7 +2908,8 @@ class TelegramMonitor:
         for index, (label, desc) in enumerate(options, 1):
             lines.append(f"{index}. {label}" + (f" - {desc}" if desc else ""))
         lines.append("")
-        lines.append(QUESTION_FOOTER_ANSWERABLE if answerable else QUESTION_FOOTER_LOCAL_ONLY)
+        lines.append(QUESTION_FOOTER_ANSWERABLE if answerable
+                     else self._text("QUESTION_FOOTER_LOCAL_ONLY"))
         return "\n".join(lines)
 
     def _answerable(self, config) -> bool:
@@ -2910,7 +2960,7 @@ class TelegramMonitor:
         if not q:
             return
         answer = clip(event.get("answer") or "", 200)
-        where = ("from Telegram" if q.get("remote_answer") is not None
+        where = (self._text("ANSWERED_REMOTE") if q.get("remote_answer") is not None
                  and q["remote_answer"] == event.get("answer") else "in Cortex")
         self._edit_question(q, f"{CONFIRM_EMOJI} Answered {where}: {answer}")
 
@@ -2930,13 +2980,13 @@ class TelegramMonitor:
             return
         body = q.get("body") or ""
         # The footer told the user how to reply; once closed it is noise.
-        for footer in (QUESTION_FOOTER_ANSWERABLE, QUESTION_FOOTER_LOCAL_ONLY):
+        for footer in (QUESTION_FOOTER_ANSWERABLE, self._text("QUESTION_FOOTER_LOCAL_ONLY")):
             body = body.replace("\n\n" + footer, "")
         try:
             if client.edit_text(q["chat_id"], q["message_id"], f"{body}\n\n{status}"):
                 self.stats["edited"] += 1
         except Exception as e:
-            log.debug("[Telegram] Question edit failed: %s", type(e).__name__)
+            self._log.debug("[Telegram] Question edit failed: %s", type(e).__name__)
 
 # answers from the phone (poller thread)
 
@@ -2962,11 +3012,11 @@ class TelegramMonitor:
         try:
             handler(question_id, answer)
         except Exception as e:
-            log.error("[Telegram] Answer handler failed: %s", type(e).__name__)
+            self._log.error("[Telegram] Answer handler failed: %s", type(e).__name__)
             with self._lock:
                 q["remote_answer"] = None
             return False
-        log.info("[Telegram] Question answered from the paired chat (%d chars)", len(answer))
+        self._log.info("[Telegram] Question answered from the paired chat (%d chars)", len(answer))
         return True
 
     def _take_answer(self, chat_id: str, body: str, message: dict,
@@ -3036,7 +3086,7 @@ class TelegramMonitor:
         warning = clip(event.get("warning") or "", 200)
         if warning:
             lines.append(warning)
-        lines.append("Approve or reject in Cortex. Approvals cannot be given from Telegram.")
+        lines.append(self._text("APPROVAL_FOOTER"))
         return "\n".join(lines)
 
     def _format_failed(self, event: dict) -> str:
@@ -3059,7 +3109,7 @@ class TelegramMonitor:
         if not text:
             return None
         if not urgent and self._quiet_now(config):
-            log.info("[Telegram] Quiet hours, dropping %s", clip(text, 40))
+            self._log.info("[Telegram] Quiet hours, dropping %s", clip(text, 40))
             return None
         client = self._ensure_client()
         if client is None:
@@ -3073,11 +3123,11 @@ class TelegramMonitor:
         """Explicit user action, so quiet hours and the event flags do not apply."""
         config = self._config_loader()
         if not config.chat_id:
-            log.info("[Telegram] Test message skipped: not paired")
+            self._log.info("[Telegram] Test message skipped: not paired")
             return
         client = self._ensure_client()
         if client is None:
-            log.info("[Telegram] Test message skipped: no token")
+            self._log.info("[Telegram] Test message skipped: no token")
             return
         if client.send_text(config.chat_id, "Test message. Cortex can reach this chat."):
             self.stats["sent"] += 1
