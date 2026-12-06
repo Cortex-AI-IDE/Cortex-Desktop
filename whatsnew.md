@@ -20,6 +20,24 @@ Cortex 3.0.84
 
 - Fewer false permission popups: a read-only search that merely mentions a risky word no longer raises "Permission Required". The reasoning-loop detector also catches short loops that repeat a few lines three times, so Cortex stops and asks instead of circling for minutes.
 
+Cortex 3.0.86
+
+- One setup now works in both Cortex Desktop and Cortex CLI. Telegram/Slack pairing, approved users, notification switches, voice language, MCP servers, switched-on skills, your provider and default model all live under `~/.cortex/` and are read by both apps. A change made in one is visible in the other.
+
+- Provider API keys are shared. Save an OpenAI, Anthropic, Google, OpenRouter, DeepSeek, MiMo or Qwen (Alibaba) key in either app and it works in the other, through the OS keyring with a private 0600 file as fallback.
+
+- Only one app runs the Telegram or Slack bot. The first one to start owns it, the other shows who holds it and offers Take over, and the previous owner stands down within 15 seconds.
+
+- MCP servers added or disabled in either app are seen by the other. Project files (`<project>/.cortex/mcp.json`, `.mcp.json`, `.cursor/mcp.json`) are read by both.
+
+- Slack voice clips are transcribed through the Cortex server, the same path Telegram voice notes use. Slack records them as MP4 with a video mimetype, so Cortex recognises the waveform/display type/file name and sends the audio correctly.
+
+Cortex 3.0.85
+
+- Slack is a second remote channel beside Telegram: pair a DM, send prompts from Slack, get run reports back, and deliver files. It uses Socket Mode, so no public URL or inbound port is needed.
+
+- Overlay scroll bars, per-tool-class "Always allow" grants, a fix for a lone virtual adapter, and a smaller dependency set.
+
 Earlier releases
 
 Cortex 3.0.82
