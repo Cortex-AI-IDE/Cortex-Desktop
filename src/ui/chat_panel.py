@@ -35,6 +35,7 @@ from PyQt6.QtWidgets import (
     QScrollArea, QTextBrowser, QTextEdit, QPushButton, QSizePolicy,
     QToolButton, QMenu, QProgressBar, QLineEdit, QTableWidget,
     QTableWidgetItem, QHeaderView, QStackedWidget, QWidgetAction, QDialog,
+    QScrollBar,
 )
 
 # The chat reads its own palette (tokens.CHAT_DARK / CHAT_LIGHT layered over
@@ -1068,6 +1069,112 @@ class _ThemedBG(QWidget):
         p = QPainter(self)
         p.fillRect(self.rect(), self._bg)
         p.end()
+
+
+class _OverlayScrollBar(QWidget):
+    """Thin scrollbar painted over the transcript, driven by the scroll
+    area's own hidden vertical bar.
+
+    Trap: a docked bar takes width from the chat, so each time it appeared or
+    hid the whole transcript re-wrapped and jumped. This one takes no layout
+    space, like the Claude desktop chat.
+    """
+
+    WIDTH = 12        # hit area at the right edge
+    _MARGIN = 3
+    _MIN_THUMB = 28
+
+    def __init__(self, area: QScrollArea):
+        super().__init__(area)
+        self._area = area
+        self._bar = area.verticalScrollBar()
+        self._hover = False
+        self._drag = None             # (press y, bar value at press)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
+        self._bar.valueChanged.connect(self._sync)
+        self._bar.rangeChanged.connect(self._sync)
+        area.installEventFilter(self)
+        self._place()
+        self._sync()
+
+    def eventFilter(self, a0, a1):
+        if a0 is self._area and a1 is not None and a1.type() == QEvent.Type.Resize:
+            self._place()
+        return False
+
+    def _place(self):
+        r = self._area.rect()
+        self.setGeometry(r.width() - self.WIDTH, 0, self.WIDTH, r.height())
+        self.raise_()
+
+    def _sync(self, *_):
+        scrollable = self._bar.maximum() > self._bar.minimum()
+        if self.isHidden() == scrollable:
+            self.setVisible(scrollable)
+            if scrollable:
+                self.raise_()
+        if scrollable:
+            self.update()
+
+    def _thumb(self):
+        from PyQt6.QtCore import QRectF
+        bar = self._bar
+        lo, hi, page = bar.minimum(), bar.maximum(), max(1, bar.pageStep())
+        track = max(1, self.height() - 2 * self._MARGIN)
+        h = min(track, max(self._MIN_THUMB, track * page / (hi - lo + page))) if hi > lo else track
+        frac = (bar.value() - lo) / (hi - lo) if hi > lo else 0.0
+        w = 8 if (self._hover or self._drag) else 6
+        return QRectF(self.WIDTH - w - 2, self._MARGIN + (track - h) * frac, w, h)
+
+    def paintEvent(self, a0):
+        from PyQt6.QtGui import QPainter
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        c = QColor(T['muted'])
+        c.setAlpha(200 if self._drag else (160 if self._hover else 110))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(c)
+        r = self._thumb()
+        p.drawRoundedRect(r, r.width() / 2, r.width() / 2)
+        p.end()
+
+    def mousePressEvent(self, a0):
+        if a0 is None or a0.button() != Qt.MouseButton.LeftButton:
+            return
+        y = a0.position().y()
+        thumb = self._thumb()
+        if thumb.top() <= y <= thumb.bottom():
+            self._drag = (y, self._bar.value())
+        else:
+            # A click on the track pages toward it, as a native scrollbar does.
+            self._bar.triggerAction(QScrollBar.SliderAction.SliderPageStepSub if y < thumb.top()
+                                    else QScrollBar.SliderAction.SliderPageStepAdd)
+        self.update()
+        a0.accept()
+
+    def mouseMoveEvent(self, a0):
+        if a0 is None:
+            return
+        if self._drag is None:
+            return
+        y0, v0 = self._drag
+        bar = self._bar
+        span = max(1.0, self.height() - 2 * self._MARGIN - self._thumb().height())
+        bar.setValue(round(v0 + (a0.position().y() - y0) * (bar.maximum() - bar.minimum()) / span))
+
+    def mouseReleaseEvent(self, a0):
+        self._drag = None
+        self.update()
+
+    def enterEvent(self, event):
+        self._hover = True
+        self.update()
+
+    def leaveEvent(self, a0):
+        self._hover = False
+        self.update()
 
 
 def _user_bubble_qss() -> str:
@@ -8023,6 +8130,19 @@ class InputArea(QWidget):
         self.mode_btn.setText(value + self._CHEVRON)
         self.mode_changed.emit(value)
 
+    def set_mode_display(self, value):
+        """Show `value` on the mode button without emitting `mode_changed`.
+
+        For callers reporting state rather than changing it, mirroring
+        `set_model_display`. The AI menu drives the mode through
+        `_on_mode_changed`, so without this the chip kept the old label.
+
+        Args:
+            value: One of the modes in MODES: 'Agent', 'Ask' or 'Plan'.
+        """
+        self.mode = value
+        self.mode_btn.setText(value + self._CHEVRON)
+
     # Max model-button width: cap long names so they don't push mic/Send off
     # the controls row. Elide the label; full name stays in the tooltip.
     _MODEL_BTN_MAX_W = 280
@@ -9839,8 +9959,8 @@ class ChatPanel(QWidget):
     model_changed = pyqtSignal(str)  # model_id (e.g. "deepseek/deepseek-chat")
     # Signal emitted when user responds to a permission request
     permission_decided = pyqtSignal(str)  # decision: 'accept' or 'reject'
-    # Signal emitted when user toggles "always allow" for bash commands
-    always_allow_changed = pyqtSignal(bool)  # allowed: True/False
+    # Removed always_allow_changed: cards now call bridge.grant_always(class), and
+    # the old bool signal reached set_always_allowed, which granted both classes.
     # Signal emitted when a file edit is accepted, main_window should reload editor
     edit_accepted = pyqtSignal(str)  # file_path
     # Signal emitted when user clicks "New Chat" and confirms
@@ -9952,7 +10072,8 @@ class ChatPanel(QWidget):
         # widgetResizable keeps the container covering it.
         self.container = _ThemedBG(T['bg'])
         self.col = QVBoxLayout(self.container)
-        self.col.setContentsMargins(12, 8, 12, 8)
+        # Right gutter clears the overlay scrollbar so bubbles and cards never touch it.
+        self.col.setContentsMargins(12, 8, _OverlayScrollBar.WIDTH + 8, 8)
         self.col.setSpacing(12)
 
         # Stable scroll: SCROLL UP locks (stops autoscroll), SCROLL TO BOTTOM unlocks.
@@ -9971,6 +10092,7 @@ class ChatPanel(QWidget):
         bar = self.scroll.verticalScrollBar()
         bar.valueChanged.connect(self._on_scroll_value_changed)
         bar.rangeChanged.connect(self._on_scroll_range_changed)
+        self._overlay_bar = _OverlayScrollBar(self.scroll)
 
         # Empty state (ring + tagline), hidden once first message is added
         self._empty_state = EmptyState()
@@ -13796,7 +13918,8 @@ class ChatPanel(QWidget):
             request_id=request_id,
             command="file_edit",
             warning="AI wants to edit files in this project",
-            patterns=[]
+            patterns=[],
+            tool_class="write",
         )
         self._active_edit_permission_card = card
 
@@ -13825,8 +13948,8 @@ class ChatPanel(QWidget):
             _swallow("raise the Windows notification for a file edit request")
 
     def on_project_access_request(self):
-        """Show initial project access permission card.
-        This is the SINGLE permission gate - once granted, all operations proceed.
+        """Show the project access card, which covers file edits.
+
         Only one card at a time, if a previous one is still pending, skip."""
         if getattr(self, '_active_project_access_card', None) is not None:
             try:
@@ -13843,7 +13966,8 @@ class ChatPanel(QWidget):
             request_id=request_id,
             command="project_access",
             warning="AI wants to access and modify project files",
-            patterns=[]
+            patterns=[],
+            tool_class="write",
         )
         self._active_project_access_card = card
 
@@ -13880,9 +14004,9 @@ class ChatPanel(QWidget):
 
     def _on_project_access_response(self, decision: str):
         """Handle project access permission response.
-        
-        This is the SINGLE initial permission gate. Once granted, all subsequent
-        operations (file edits, bash, etc.) proceed without asking again.
+
+        This gate guards file edits only. Commands still ask their own card,
+        which is why "always" here grants the write class alone.
         """
         import logging
         log = logging.getLogger(__name__)
@@ -13894,11 +14018,11 @@ class ChatPanel(QWidget):
         else:
             bridge_decision = "reject"
         
-        # Handle "always allow" toggle
-        if decision == "always":
-            self.always_allow_changed.emit(True)
+        # "Always" is recorded by the bridge per class; its always_allowed_changed
+        # signal refreshes the status bar. Emitting always_allow_changed as well
+        # reached set_always_allowed, which granted both classes from one click.
         if hasattr(self, '_bridge') and self._bridge:
-            self._bridge.on_project_access_respond(decision)
+            self._bridge.on_project_access_respond(decision, "write")
             # Do NOT call on_permission_respond here: it uses _permission_event (a third
             # event system) and sets _always_allowed=True on any accept, breaking once/always.
             # on_project_access_respond above is the single source of truth.
@@ -13914,7 +14038,7 @@ class ChatPanel(QWidget):
         """Handle file edit permission response from PermissionCard (file edit mode).
         
         On reject: inject visible STOP message so AI sees it immediately.
-        On always: emit always_allow_changed so future edits don't ask again.
+        On always: the bridge records the "write" grant, so later edits stop asking.
         The bridge handler (on_file_edit_permission_respond) also sets
         _stop_requested on reject to break the agentic loop.
         """
@@ -13928,11 +14052,10 @@ class ChatPanel(QWidget):
         else:
             bridge_decision = "reject"
         
-        # Handle "always allow" toggle
-        if decision == "always":
-            self.always_allow_changed.emit(True)
+        # "Always" is recorded by the bridge per class (see the project-access
+        # handler above for why always_allow_changed is not emitted here).
         if hasattr(self, '_bridge') and self._bridge:
-            self._bridge.on_file_edit_permission_respond(decision)
+            self._bridge.on_file_edit_permission_respond(decision, "write")
             # NOTE: Do NOT call on_project_access_respond here, that was
             # causing a double-fire where one button click triggered BOTH
             # permission handlers simultaneously.
@@ -13961,7 +14084,8 @@ class ChatPanel(QWidget):
                         patterns = [str(f) for f in files]
             except (json.JSONDecodeError, ValueError):
                 patterns = [files_json]
-        card = PermissionCard(request_id, command, warning, patterns=patterns)
+        card = PermissionCard(request_id, command, warning, patterns=patterns,
+                              tool_class="execute")
         card.allow_once.connect(lambda rid: self._on_permission_response(rid, "once", command))
         card.allow_always.connect(lambda rid: self._on_permission_response(rid, "always", command))
         card.rejected.connect(lambda rid: self._on_permission_response(rid, "reject", command))
@@ -13993,13 +14117,12 @@ class ChatPanel(QWidget):
         
         log.info(f"[PERMISSION] {request_id} -> {response} (decision={decision})")
         
-        # If "Allow Always" was clicked, set the persistent flag so future
-        # commands don't ask for permission again
+        # "Allow always" on a command card covers commands only, so trusting
+        # Bash does not also stop the file-edit cards.
         if response == "always":
-            self.always_allow_changed.emit(True)
             if hasattr(self, '_bridge') and self._bridge:
                 try:
-                    self._bridge.set_always_allowed(True)
+                    self._bridge.grant_always("execute")
                 except Exception:
                     _swallow("persist always-allow on the bridge")
         
@@ -16161,11 +16284,10 @@ class ChatPanel(QWidget):
                 return
 
             total = len(valid_msgs)
-            # Each message is ~4-6 QTextBrowsers, all re-polished by
-            # setStyleSheet() on theme switch: 34 messages / 209 widgets took
-            # 75+ seconds. Trim to this cap; older messages lazy-load on scroll.
-            # Last 6 messages (~3 turns): rebuilt on every project switch, and 12
-            # took 0.3-0.7s there while only the newest one or two are on screen.
+            # Each message is ~4-6 QTextBrowsers, all re-polished by setStyleSheet() on a
+            # theme switch: 34 messages / 209 widgets took 75+ seconds. Trim to this cap;
+            # older messages lazy-load on scroll. Last 6 (~3 turns) are rebuilt on every
+            # project switch and 12 took 0.3-0.7s there, while only the newest two show.
             INITIAL_LOAD = 6
 
             # Full list for lazy loading on scroll-up. Kept in locals and

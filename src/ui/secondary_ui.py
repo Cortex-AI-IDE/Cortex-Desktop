@@ -32,11 +32,16 @@ def _tint(hexcol: str, alpha: float) -> str:
 # PERMISSION CARD  (Deny / Always allow, Allow once in the ▾ menu)
 # The gate cards ask about the whole project, not one command.
 _GATE_COMMANDS = {
-    "project_access": "All file edits and commands in this project, also after a "
+    "project_access": "All file edits in this project, also after a "
                       "restart, until you turn it off in the status bar.",
     "file_edit": "All file edits in this project, until you turn it off in the "
                  "status bar.",
 }
+
+# What one "Allow always" click covers (src/core/project_permissions.py). It
+# used to cover everything from a single click, so trusting edits silently
+# stopped the command prompt too.
+_CLASS_LABELS = {"write": "edits", "execute": "commands"}
 
 
 class PermissionCard(QFrame):
@@ -54,11 +59,17 @@ class PermissionCard(QFrame):
     rejected     = pyqtSignal(str)   # request_id
 
     def __init__(self, request_id: str, command: str, warning: str = "",
-                 patterns: list[str] | None = None, parent=None):
+                 patterns: list[str] | None = None, parent=None,
+                 tool_class: str | None = None):
         super().__init__(parent)
         self._rid = request_id
         self._command = command
         self._warning = warning
+        if tool_class is None:
+            # The gate cards ("project_access", "file_edit") only guard writes.
+            tool_class = "write" if command in _GATE_COMMANDS else "execute"
+        self._tool_class = tool_class if tool_class in _CLASS_LABELS else "execute"
+        self._class_label = _CLASS_LABELS[self._tool_class]
         self._patterns = patterns or ([command] if command and command not in _GATE_COMMANDS else [])
         self._resolved = False
         self._shortcuts: list = []
@@ -135,7 +146,8 @@ class PermissionCard(QFrame):
                 "border-radius:6px;padding:8px 10px;")
             self._v.addWidget(code)
 
-        self._v.addWidget(self._label("“Always allow” covers:", T['muted'], 12))
+        self._v.addWidget(self._label(f"“Always allow {self._class_label}” covers:",
+                                      T['muted'], 12))
         if self._patterns:
             for pat in self._patterns:
                 self._v.addWidget(self._label(pat, T['text_dim'], 12, mono=True))
@@ -148,7 +160,7 @@ class PermissionCard(QFrame):
         row.setSpacing(6)
         row.addStretch()
         deny = self._button("Deny", primary=False)
-        always = self._button("Always allow   Ctrl Shift ⏎", primary=True)
+        always = self._button(f"Always allow {self._class_label}   Ctrl Shift ⏎", primary=True)
         more = self._button("▾", primary=True)
         more.setFixedWidth(30)
         menu = QMenu(more)
