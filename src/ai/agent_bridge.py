@@ -347,6 +347,18 @@ _AUTO_MODE_WRITE_TOOLS = frozenset({
     "Bash", "Edit", "Write", "CreateFile", "edit_file", "write_file", "create_file",
 })
 
+_PERMISSION_CLASSES = ("write", "execute")
+_TOOL_PERMISSION_CLASS = {
+    "Edit": "write", "Write": "write", "CreateFile": "write", "NotebookEdit": "write",
+    "edit_file": "write", "write_file": "write", "create_file": "write",
+    "Bash": "execute", "PowerShell": "execute",
+}
+
+
+def _permission_class(tool_name: str) -> Optional[str]:
+    """Which "Allow always" grant covers `tool_name`, None when unknown."""
+    return _TOOL_PERMISSION_CLASS.get(tool_name or "")
+
 
 class _SkipSemantic(Exception):
     """Control-flow marker: skip the semantic index update for this call.
@@ -1643,12 +1655,12 @@ class BridgeBashTool:
                 warning = ("This folder is in Restricted Mode, so every command "
                            "needs your approval. Trust the folder from the status "
                            "bar to stop these prompts.")
-        if warning and self._bridge.always_allowed:
+        if warning and self._bridge.auto_ok("execute"):
             log.info(
                 "[BRIDGE] Permission gate bypassed (always_allow=True): %s",
                 command[:180].replace("\n", " "),
             )
-        if warning and not self._bridge.stop_requested and not self._bridge.always_allowed:
+        if warning and not self._bridge.stop_requested and not self._bridge.auto_ok("execute"):
             affected = _extract_affected_paths(command)
             import json as _json
             # Create a fresh event for this request
@@ -3879,6 +3891,7 @@ class CortexAgentBridge(QObject):
         self._terminal      = None
         self._ui_parent     = None
         self._always_allowed: bool = False
+        self._auto_classes: set[str] = set()   # "Allow always" grants, one entry per class
         self._file_edit_permission: Optional[str] = None  # None=not asked, "once", "always", "rejected"
         self._file_edit_permission_event: Optional[threading.Event] = None
         self._project_access_granted: bool = False  # Single initial permission gate
@@ -4190,8 +4203,24 @@ class CortexAgentBridge(QObject):
     
     @property
     def always_allowed(self) -> bool:
-        """Check if tools are always allowed without permission."""
+        """True when "Allow always" is on for at least one class."""
         return self._always_allowed
+
+    def auto_ok(self, tool_class: Optional[str]) -> bool:
+        """True when "Allow always" covers `tool_class` in the open project.
+
+        Per class so trusting edits does not also silence the command card.
+        The whole-project flag still counts: it predates classes and meant
+        every tool, so an old grant keeps working.
+        """
+        if self._always_allowed:
+            return True
+        return bool(tool_class) and tool_class in self._auto_classes
+
+    def auto_ok_for(self, tool_name: str) -> bool:
+        """`auto_ok` for a tool name. A tool with no class gets the
+        whole-project flag only, so a write grant never covers it."""
+        return self.auto_ok(_permission_class(tool_name))
     
     @property
     def stop_requested(self) -> bool:
@@ -8122,9 +8151,8 @@ Required behavior:
         )
 # Critical signals (session_saved_to_memory, agent_status_update('ready'),
 # response_chunk) must never be batched: dropping the first two sticks the New Chat
-# spinner, the last empties chat. Use `==`, NOT `is`: PyQt6 makes a fresh bound
-# signal per access, so `is` was always False and 120 chunks delivered only 46 with
-# the last held into a phantom turn.
+# spinner, the last empties chat. Use `==`, NOT `is`: PyQt6 makes a fresh bound signal
+# per access, so `is` was always False and 120 chunks gave 46, last one in a phantom turn.
         _is_critical = (
             signal == self.session_saved_to_memory
             or signal == self.agent_status_update
@@ -9683,7 +9711,7 @@ Required behavior:
                         # Bash, making structured edits the most-blocked path and pushing the model to
                         # throwaway shell/python string surgery. Edit/Write are scoped, diffable, revertible,
                         # so they get at least Bash's latitude.
-                        if self._always_allowed and tool_name in _AUTO_MODE_WRITE_TOOLS:
+                        if self.auto_ok_for(tool_name) and tool_name in _AUTO_MODE_WRITE_TOOLS:
                             log.info(f"[AUTONOMY] AUTO-mode: allowing {tool_name} despite permission request ({decision.reason})")
                             # Continue to dispatch, don't return early
                         else:
@@ -9709,7 +9737,7 @@ Required behavior:
             try:
                 _should_proceed, _safety_warnings = self._safety.check_tool_call(
                     tool_name, args,
-                    is_auto_mode=self._always_allowed,
+                    is_auto_mode=self.auto_ok_for(tool_name),
                 )
                 for _warn in _safety_warnings:
                     log.warning(f"[SAFETY] {tool_name}: {_warn[:200]}")
@@ -9720,7 +9748,7 @@ Required behavior:
                     # AUTO mode warns rather than blocks Bash AND edit tools alike. When only Bash was
                     # exempt, a blocked Edit taught the model to route changes through shell scripts
                     # (which silently fail to match far more often). Only ASK mode hard-blocks.
-                    if self._always_allowed and tool_name in _AUTO_MODE_WRITE_TOOLS:
+                    if self.auto_ok_for(tool_name) and tool_name in _AUTO_MODE_WRITE_TOOLS:
                         log.warning(
                             f"[SAFETY] AUTO-mode: allowing {tool_name} despite safety warning "
                             f"({_safety_warnings[0][:100] if _safety_warnings else 'no details'})"
@@ -11169,7 +11197,7 @@ Required behavior:
                 existing_size = os.path.getsize(full_path)
                 new_size = len(content.encode('utf-8'))
                 if existing_size > 50_000 and new_size < existing_size * 0.05:
-                    if self._always_allowed:
+                    if self.auto_ok("write"):
                         # AUTO mode: warn but proceed
                         log.warning(
                             f"[WRITE] Catastrophic overwrite warning: {os.path.basename(full_path)} "
@@ -11193,7 +11221,7 @@ Required behavior:
 
 # Project access permission gate for Write on existing files
         # Single initial permission: once granted, all operations proceed without asking.
-        if not self._project_access_granted and not self._always_allowed and not self._stop_requested:
+        if not self._project_access_granted and not self.auto_ok("write") and not self._stop_requested:
             granted = await self._request_project_access()
             if not granted:
                 return ToolResult(tool_id=tool_id, result=None, success=False,
@@ -11232,7 +11260,7 @@ Required behavior:
                 # would otherwise be a no-op). Honour _dispatch_edit's permission flag: Write used
                 # to stage unconditionally while Edit wrote directly, an incoherent view that made
                 # the agent "fix" stale results repeatedly.
-                _w_has_permission = (self._always_allowed
+                _w_has_permission = (self.auto_ok("write")
                                      or self._file_edit_permission in ("once", "always"))
                 if (not is_new) and (original_content is not None) \
                         and (original_content != content) and not _w_has_permission:
@@ -11273,7 +11301,7 @@ Required behavior:
                 # and the NEW content in the signal can confuse caches. Emit only for non-deferred.
                 _is_deferred = ((not is_new) and (original_content is not None)
                         and (original_content != content)
-                        and not (self._always_allowed
+                        and not (self.auto_ok("write")
                         or self._file_edit_permission in ("once", "always")))
                 if not _is_deferred:
                     try:
@@ -11346,7 +11374,7 @@ Required behavior:
 
             # Defer mechanism (fallback): same permission gate as the primary path and
             # _dispatch_edit, or this path re-introduces split-brain (Edit on disk, Write not).
-            _wf_has_permission = (self._always_allowed
+            _wf_has_permission = (self.auto_ok("write")
                                   or self._file_edit_permission in ("once", "always"))
             if (not is_new) and (original_content is not None) \
                     and (original_content != content) and not _wf_has_permission:
@@ -11377,7 +11405,7 @@ Required behavior:
             # ── Emit UI signals (non-critical) ──
             _is_deferred = ((not is_new) and (original_content is not None)
                     and (original_content != content)
-                    and not (self._always_allowed
+                    and not (self.auto_ok("write")
                     or self._file_edit_permission in ("once", "always")))
             if not _is_deferred:
                 try:
@@ -11498,7 +11526,7 @@ Required behavior:
 # Edit permission gate: Always Allow = never ask this session; Allow Once = this
 # edit then reset the card; Reject = this edit then reset. New files bypass via
 # _dispatch_write.
-        if not self._project_access_granted and not self._always_allowed and not self._stop_requested:
+        if not self._project_access_granted and not self.auto_ok("write") and not self._stop_requested:
             granted = await self._request_project_access()
             if not granted:
                 return ToolResult(tool_id=tool_id, result=None, success=False,
@@ -11639,7 +11667,7 @@ Required behavior:
             )
 
         # ── Write to disk directly (permission granted) or store as deferred ──
-        _has_permission = self._always_allowed or self._file_edit_permission in ("once", "always")
+        _has_permission = self.auto_ok("write") or self._file_edit_permission in ("once", "always")
         if _has_permission:
             try:
                 self._write_keep_eol(full_path, full_new)
@@ -11695,7 +11723,7 @@ Required behavior:
         # "once" → reset so the card appears again for the next edit
         if self._file_edit_permission == "once":
             self._file_edit_permission = None
-        _has_perm = self._always_allowed or _perm_snapshot in ("once", "always")
+        _has_perm = self.auto_ok("write") or _perm_snapshot in ("once", "always")
 
 # Cross-file breakage (edit impact.py): removing a function in A compiles A but
 # breaks B's import only at RUNTIME (manage.py runserver). AST-diff old/new, scan
@@ -14246,9 +14274,9 @@ Required behavior:
         # (Phase 3 of _process_queue) wakes up and processes the cancellation.
         self._worker.queue_message({"type": "stop"})
 
-    def on_file_edit_permission_respond(self, decision: str):
+    def on_file_edit_permission_respond(self, decision: str, tool_class: str = "write"):
         """Called when user responds to the file-edit permission card.
-        decision: 'once', 'always', or 'rejected'
+        decision: 'once', 'always', or 'rejected'; tool_class: what "always" grants
 
         CRITICAL: When the user rejects a file edit, we set _stop_requested = True
         so the agentic loop breaks IMMEDIATELY. This prevents the AI from writing
@@ -14257,9 +14285,7 @@ Required behavior:
         log.info(f"[BRIDGE] File edit permission response: {decision}")
         self._file_edit_permission = decision
         if decision == "always":
-            self._always_allowed = True
-            self._remember_always_allowed()
-            self._announce_always_allowed()
+            self.grant_always(tool_class)
         # ── ENFORCE USER CHOICE: reject = abort the current turn ──
         if decision == "rejected":
             self._stop_requested = True
@@ -14267,25 +14293,23 @@ Required behavior:
         if self._file_edit_permission_event is not None:
             self._file_edit_permission_event.set()
 
-    def on_project_access_respond(self, decision: str):
+    def on_project_access_respond(self, decision: str, tool_class: str = "write"):
         """User responded to the project access permission card.
 
         'once' allows THIS edit only (_project_access_granted stays False so the
-        gate re-triggers next edit); 'always' allows all future edits in this
+        gate re-triggers next edit); 'always' allows this class of tool in this
         project, including after restart; 'rejected' stops the agentic loop.
         """
         log.info(f"[BRIDGE] Project access permission response: {decision}")
         if decision == "once":
             # Do NOT set _project_access_granted = True.
-            # Keeping it False ensures the gate at line 8773 re-triggers
-            # for the next edit, showing a fresh permission card each time.
+            # Keeping it False ensures the gate re-triggers for the next edit,
+            # showing a fresh permission card each time.
             self._file_edit_permission = "once"
         elif decision == "always":
             self._project_access_granted = True
-            self._always_allowed = True
             self._file_edit_permission = "always"
-            self._remember_always_allowed()
-            self._announce_always_allowed()
+            self.grant_always(tool_class)
         elif decision == "rejected":
             self._project_access_granted = False
             self._stop_requested = True
@@ -14296,14 +14320,15 @@ Required behavior:
         if self._project_access_event is not None:
             self._project_access_event.set()
 
-    async def _request_project_access(self) -> bool:
+    async def _request_project_access(self, tool_class: str = "write") -> bool:
         """Ask the user for project access. True if granted, False if rejected.
 
         'once' returns True but leaves _project_access_granted False so the next
-        edit asks again; 'always' sets _always_allowed. Trap: the wait must be
-        indefinite (Stop/Reject polled), a 60s timeout failed the tool.
+        edit asks again; 'always' saves the class in project_permissions. Trap:
+        the wait must be indefinite (Stop/Reject polled), a 60s timeout failed
+        the tool.
         """
-        if self._project_access_granted or self._always_allowed:
+        if self._project_access_granted or self.auto_ok(tool_class):
             return True
 
         evt = threading.Event()
@@ -14937,12 +14962,31 @@ Required behavior:
         self._cursor_pos  = None
 
     def set_always_allowed(self, allowed: bool):
-        """True: the user chose "Allow always" (remembered for this project).
-        False: back to asking for now; what is remembered is left alone (Restricted
-        Mode calls this; turning it off for good is revoke_always_allowed)."""
-        self._always_allowed = allowed
+        """Whole-project switch (status bar, Restricted Mode): both classes.
+
+        True grants both and remembers them; False stops auto-allowing now but
+        leaves what is remembered alone (turning it off for good is
+        revoke_always_allowed). A card grants one class via grant_always."""
         if allowed:
+            self._auto_classes = set(_PERMISSION_CLASSES)
             self._remember_always_allowed()
+        else:
+            self._auto_classes = set()
+        self._always_allowed = allowed
+        self._announce_always_allowed()
+
+    def grant_always(self, tool_class: str):
+        """Remember "Allow always" for one class in the open project.
+
+        One card used to silence both prompts, so a user who trusted edits had
+        no way to keep being asked before a command ran.
+        """
+        if tool_class not in _PERMISSION_CLASSES:
+            log.warning(f"[BRIDGE] Allow always: unknown class {tool_class!r}, ignored")
+            return
+        self._auto_classes = set(self._auto_classes) | {tool_class}
+        self._always_allowed = True
+        self._remember_always_allowed(tool_class)
         self._announce_always_allowed()
 
     def _announce_always_allowed(self):
@@ -14952,7 +14996,7 @@ Required behavior:
         except RuntimeError:
             _swallow()
 
-    def _remember_always_allowed(self):
+    def _remember_always_allowed(self, tool_class: Optional[str] = None):
         """Keep "Allow always" for the open project, across restarts. Not in
         Restricted Mode: an untrusted folder keeps asking."""
         root = self._project_root
@@ -14963,30 +15007,33 @@ Required behavior:
             if workspace_trust.is_restricted(root):
                 log.info("[BRIDGE] Allow always: not remembered, folder is in Restricted Mode")
                 return
-            project_permissions.remember(root)
+            project_permissions.remember(root, tool_class)
         except Exception as e:
             log.warning(f"[BRIDGE] Allow always could not be remembered: {e}")
 
     def apply_remembered_access(self) -> bool:
-        """Set the permission state to the open project's saved answer: on
-        when "Allow always" was chosen there (and the folder is trusted), else
-        asking. Returns whether it is on."""
+        """Load the open project's saved grants. Returns whether any exists.
+
+        An untrusted folder grants nothing whatever the file says."""
         root = self._project_root
-        granted = False
+        granted: set[str] = set()
         try:
             from src.core import project_permissions, workspace_trust
-            granted = (bool(root) and project_permissions.is_always(root)
-                       and not workspace_trust.is_restricted(root))
+            if root and not workspace_trust.is_restricted(root):
+                granted = set(project_permissions.classes(root))
         except Exception as e:
             log.warning(f"[BRIDGE] remembered Allow always not read: {e}")
-        self._always_allowed = granted
-        self._project_access_granted = granted
+        self._auto_classes = granted
+        self._always_allowed = bool(granted)
+        # The project-access gate only ever guards writes, so it follows "write".
+        self._project_access_granted = "write" in granted
         if not granted and self._file_edit_permission == "always":
             self._file_edit_permission = None
         if granted:
-            log.info(f"[BRIDGE] Allow always is on for this project (remembered): {root}")
+            log.info(f"[BRIDGE] Allow always is on for this project (remembered): "
+                     f"{root} ({', '.join(sorted(granted))})")
         self._announce_always_allowed()
-        return granted
+        return bool(granted)
 
     def revoke_always_allowed(self):
         """Turn "Allow always" off for the open project: forget it and ask again."""
@@ -14995,6 +15042,7 @@ Required behavior:
             project_permissions.forget(self._project_root)
         except Exception as e:
             log.warning(f"[BRIDGE] Allow always could not be forgotten: {e}")
+        self._auto_classes = set()
         self._always_allowed = False
         self._project_access_granted = False
         if self._file_edit_permission == "always":
