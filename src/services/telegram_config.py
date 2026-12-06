@@ -175,6 +175,13 @@ def _read_events(raw: object) -> frozenset[str]:
 def load() -> TelegramConfig:
     """Read Telegram settings from ``Settings``, validating as it goes."""
     settings = get_settings()
+    # Shared state v1: the CLI may have changed a field while this process is
+    # running. Overlay it in memory; settings.json is written on the next save.
+    try:
+        from src.core import shared_state
+        shared_state.pull_remote_into_settings(settings)
+    except Exception as e:
+        log.debug("[Telegram] shared-state read skipped: %s", e)
     return TelegramConfig(
         enabled=settings.get("telegram", "enabled", default=False) is True,
         chat_id=str(settings.get("telegram", "chat_id", default="") or "").strip(),
@@ -207,11 +214,23 @@ def load() -> TelegramConfig:
 
 
 def get_token() -> Optional[str]:
-    """Return the stored bot token, or None when Telegram has not been set up."""
+    """Return the stored bot token, or None when Telegram has not been set up.
+
+    KeyManager is the primary copy. The shared 0600 file is the fallback, so a
+    token saved by Cortex CLI is usable here without re-pasting it.
+    """
+    token = None
     try:
-        return get_key_manager().get_key(TOKEN_PROVIDER)
+        token = get_key_manager().get_key(TOKEN_PROVIDER)
     except Exception as e:
         log.error("[Telegram] Could not read token: %s", e)
+    if token:
+        return token
+    try:
+        from src.core import shared_state
+        return shared_state.read_secret("telegram", "botToken")
+    except Exception as e:
+        log.debug("[Telegram] shared token read skipped: %s", e)
         return None
 
 
@@ -228,6 +247,12 @@ def set_token(raw: str) -> bool:
     ok = get_key_manager().store_key(TOKEN_PROVIDER, token)
     if not ok:
         log.error("[Telegram] KeyManager refused to store the token")
+    if ok:
+        try:
+            from src.core import shared_state
+            shared_state.write_secret("telegram", "botToken", token)
+        except Exception as e:
+            log.warning("[Telegram] shared token mirror failed: %s", e)
     return ok
 
 
@@ -235,10 +260,16 @@ def clear_token() -> bool:
     """Forget the token. The chat_id is left alone so re-adding the same bot
     does not force a second pairing."""
     try:
-        return get_key_manager().delete_key(TOKEN_PROVIDER)
+        ok = get_key_manager().delete_key(TOKEN_PROVIDER)
     except Exception as e:
         log.error("[Telegram] Could not delete token: %s", e)
-        return False
+        ok = False
+    try:
+        from src.core import shared_state
+        shared_state.clear_secret("telegram", "botToken")
+    except Exception as e:
+        log.debug("[Telegram] shared token clear skipped: %s", e)
+    return ok
 
 
 def set_enabled(value: bool) -> None:

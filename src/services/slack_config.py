@@ -50,6 +50,12 @@ BOT_EVENTS = ("message.im",)
 def load() -> SlackConfig:
     """Read Slack settings, validating as it goes."""
     s = get_settings()
+    # Shared state v1: pick up a change made in Cortex CLI without a restart.
+    try:
+        from src.core import shared_state
+        shared_state.pull_remote_into_settings(s)
+    except Exception as e:
+        log.debug("[Slack] shared-state read skipped: %s", e)
     return SlackConfig(
         enabled=s.get(SECTION, "enabled", default=False) is True,
         chat_id=str(s.get(SECTION, "chat_id", default="") or "").strip(),
@@ -69,10 +75,20 @@ def load() -> SlackConfig:
 
 
 def _get(provider: str) -> Optional[str]:
+    """KeyManager first, then the shared 0600 file written by Cortex CLI."""
     try:
-        return get_key_manager().get_key(provider)
+        value = get_key_manager().get_key(provider)
     except Exception as e:
         log.error("[Slack] Could not read a token: %s", type(e).__name__)
+        value = None
+    if value:
+        return value
+    try:
+        from src.core import shared_state
+        kind = "appToken" if provider == APP_PROVIDER else "botToken"
+        return shared_state.read_secret("slack", kind)
+    except Exception as e:
+        log.debug("[Slack] shared token read skipped: %s", e)
         return None
 
 
@@ -118,6 +134,12 @@ def set_tokens(bot: str = "", app: str = "") -> str:
         if value and not km.store_key(provider, value):
             log.error("[Slack] KeyManager refused to store a token")
             return "error"
+        if value:
+            try:
+                from src.core import shared_state
+                shared_state.write_secret("slack", "appToken" if provider == APP_PROVIDER else "botToken", value)
+            except Exception as e:
+                log.warning("[Slack] shared token mirror failed: %s", e)
     return "ok"
 
 
@@ -130,6 +152,12 @@ def clear_token() -> bool:
         except Exception as e:
             log.error("[Slack] Could not delete a token: %s", type(e).__name__)
             ok = False
+    try:
+        from src.core import shared_state
+        shared_state.clear_secret("slack", "botToken")
+        shared_state.clear_secret("slack", "appToken")
+    except Exception as e:
+        log.debug("[Slack] shared token clear skipped: %s", e)
     return ok
 
 

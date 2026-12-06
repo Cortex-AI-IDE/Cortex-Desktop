@@ -553,6 +553,13 @@ class KeyManager:
             
             # Store in encrypted file (BACKUP)
             self._store_encrypted_file(provider, api_key)
+
+            # Shared state v1: mirror model-provider keys for Cortex CLI.
+            try:
+                from src.core import shared_state
+                shared_state.write_provider_key_file(provider, api_key)
+            except Exception as e:
+                log.debug(f"[KeyManager] shared provider-key mirror skipped: {e}")
             
             # Cache the key
             self._cache[provider] = api_key
@@ -592,6 +599,16 @@ class KeyManager:
         # Try encrypted file (BACKUP)
         if not key:
             key = self._get_encrypted_file(provider)
+
+        # Shared state v1: a provider key saved by Cortex CLI lives in the same
+        # OS keyring; on Windows the CLI cannot read that, so it writes the
+        # 0600 shared file instead. Internal names are not touched.
+        if not key:
+            try:
+                from src.core import shared_state
+                key = shared_state.read_provider_key_file(provider)
+            except Exception as e:
+                log.debug(f"[KeyManager] shared provider-key read skipped: {e}")
         
         if key:
             # Sanitize retrieved key (strip null bytes, spaces, etc.)
@@ -789,6 +806,12 @@ class KeyManager:
                 # encrypted file after the caller was told it was deleted.
                 log.warning(f"[KeyManager] could not remove {provider} from the encrypted file: {e}")
             
+            try:
+                from src.core import shared_state
+                shared_state.clear_provider_key_file(provider)
+            except Exception as e:
+                log.debug(f"[KeyManager] shared provider-key clear skipped: {e}")
+
             return deleted
             
         except Exception as e:

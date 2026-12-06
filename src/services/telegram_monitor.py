@@ -1518,6 +1518,11 @@ class TelegramMonitor:
                 thread.join(timeout=timeout)
         self._worker = None
         self._pair_thread = None
+        try:
+            from src.core import shared_state
+            shared_state.release_remote_lock(self.CHANNEL.lower(), "desktop")
+        except Exception:
+            pass
 
     def revoke_pairing(self, forget_token: bool = False) -> bool:
         """Unpair: forget the chat and everything held for it.
@@ -1886,6 +1891,26 @@ class TelegramMonitor:
         updates and one of them would lose messages without any error.
         """
         stop_event = stop_event or self._pair_stop
+        # Shared state v1: one process owns this bot. Two pollers would split
+        # Telegram's per-bot offset between them with no error, so the loser
+        # stands down instead of silently stealing messages.
+        shared = None
+        try:
+            from src.core import shared_state as shared
+            # Wait for the other client to finish instead of giving up: when
+            # the CLI closes its bridge, Desktop takes over without a restart.
+            while not (self._stop.is_set() or stop_event.is_set()):
+                owner = shared.acquire_remote_lock(self.CHANNEL.lower(), "desktop")
+                if owner.get("ok"):
+                    break
+                self._log.info("[%s] bridge is held by %s; waiting",
+                               self.CHANNEL,
+                               shared.describe_lock(self.CHANNEL.lower()))
+                stop_event.wait(5.0)
+            if not shared.owns_remote_lock(self.CHANNEL.lower(), "desktop"):
+                return
+        except Exception as exc:
+            self._log.debug("[%s] shared lock unavailable: %s", self.CHANNEL, exc)
         offset: Optional[int] = None
         delay = self._poll_interval
         # A freshly issued code is almost always paired within minutes, so the
@@ -1893,6 +1918,11 @@ class TelegramMonitor:
         # Without this a 90-day code would be two requests a second for months.
         fast_until = time.monotonic() + PAIR_FAST_WINDOW_S
         while not (self._stop.is_set() or stop_event.is_set()):
+            if shared is not None and not shared.owns_remote_lock(
+                    self.CHANNEL.lower(), "desktop"):
+                self._log.info("[%s] another Cortex client took over; stopping",
+                               self.CHANNEL)
+                return
             config = self._safe_config()
             pairing_wanted = self._pairing.pending() is not None
             inbound_wanted = bool(config.inbound_enabled and config.chat_id)
@@ -2360,7 +2390,11 @@ class TelegramMonitor:
         if transcribe is None:
             from src.core.voice_input import transcribe_bytes
             transcribe = transcribe_bytes
-        text, error = transcribe(data, INBOUND_VOICE_MIME, [], self._voice_lang())
+        # Telegram delivers OGG/Opus, but the same path serves Slack clips,
+        # which may be MP4/M4A or MP3. The update carries the real mimetype.
+        voice_meta = message.get("voice") or message.get("audio") or {}
+        mime = str(voice_meta.get("mime_type") or INBOUND_VOICE_MIME)
+        text, error = transcribe(data, mime, [], self._voice_lang())
         if error:
             # The server's own sentence: it already names a missing
             # subscription, a too-long recording or a transport failure.

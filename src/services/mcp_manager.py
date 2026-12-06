@@ -792,8 +792,17 @@ class MCPManager:
         # Only servers that live in OUR file are written back. A server
         # inherited from another tool stays in its own file; copying it here
         # would fork the config and let the two drift apart.
-        data = {"mcpServers": {c.name: c.to_dict() for c in servers.values()
-                               if c.scope == scope and c.source == "cortex"}}
+        #
+        # Shared state v1: keep top-level keys we do not own (the CLI's
+        # `cortex` label block, a future `version`, anything else). Dropping
+        # them would make the other client rewrite the file on every save.
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            data = existing if isinstance(existing, dict) else {}
+        except (OSError, ValueError):
+            data = {}
+        data["mcpServers"] = {c.name: c.to_dict() for c in servers.values()
+                              if c.scope == scope and c.source == "cortex"}
         tmp = str(path) + ".tmp"
         Path(tmp).write_text(json.dumps(data, indent=2), encoding="utf-8")
         os.replace(tmp, path)

@@ -202,6 +202,23 @@ class Settings:
         atexit.register(self.flush)
         self._load()
 
+    def apply_shared(self, updates: dict) -> None:
+        """Merge shared-state fields into memory without saving.
+
+        Used by shared_state.pull_remote_into_settings(): the CLI may have
+        changed a remote-channel field while this process was running. No
+        _save() here: the next real settings change persists it, and saving on
+        every read would fight the other client.
+        """
+        def merge(node: dict, patch: dict) -> None:
+            for key, value in patch.items():
+                if isinstance(value, dict) and isinstance(node.get(key), dict):
+                    merge(node[key], value)
+                else:
+                    node[key] = value
+
+        merge(self._data, updates)
+
     def _load(self):
         """Load settings from disk, merging with defaults."""
         self._config_dir.mkdir(parents=True, exist_ok=True)
@@ -454,6 +471,7 @@ class Settings:
             error = self._write_payload(payload, tmp)
             if error is None:
                 self._save_dirty = False
+                self._push_shared()
                 return
             if attempt + 1 >= _SAVE_RETRIES:
                 self._save_dirty = True   # a later flush() tries again
@@ -476,6 +494,24 @@ class Settings:
                           f"written on the next successful save.")
             else:
                 time.sleep(_SAVE_RETRY_DELAY)
+
+    def _push_shared(self) -> None:
+        """Mirror remote channels and the model choice into the shared files."""
+        touched_remote = any(path and path[0] in ("telegram", "slack") for path in self._touched)
+        touched_ai = any(
+            path and len(path) >= 2 and path[0] == "ai" and path[1] in ("provider", "model", "model_id")
+            for path in self._touched
+        )
+        if not (touched_remote or touched_ai):
+            return
+        try:
+            from src.core import shared_state
+            if touched_remote:
+                shared_state.push_remote_from_settings(self._data)
+            if touched_ai:
+                shared_state.push_preferences_from_settings(self._data)
+        except Exception as exc:
+            log.debug("[Settings] shared-state push skipped: %s", exc)
 
     def _write_payload(self, payload: str, tmp: str) -> OSError | None:
         """Put payload on disk. None on success, else the error that stopped it.
@@ -575,4 +611,21 @@ def get_settings() -> Settings:
     global _settings
     if _settings is None:
         _settings = Settings()
+        # Shared state v1: seed remote.json/secrets.json from this install,
+        # then overlay whatever the other client wrote. Failures are silent:
+        # a damaged shared file must never stop Desktop from starting.
+        try:
+            from src.core import shared_state
+            shared_state.migrate_from_settings(_settings._data)
+            shared_state.migrate_secrets()
+            shared_state.pull_remote_into_settings(_settings)
+            shared_state.pull_preferences_into_settings(_settings, force=True)
+        except Exception as exc:
+            log.debug("[Settings] shared-state init skipped: %s", exc)
+    else:
+        try:
+            from src.core import shared_state
+            shared_state.pull_preferences_into_settings(_settings)
+        except Exception:
+            pass
     return _settings

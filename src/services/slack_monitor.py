@@ -53,6 +53,10 @@ IMAGE_TYPES = frozenset({"image/png", "image/jpeg", "image/webp", "image/gif"})
 _BARE_COMMAND_RE = re.compile(r"^(help|status|screenshot|start)[.!?]*$", re.IGNORECASE)
 _BARE_PAIR_RE = re.compile(r"^pair\s+(\S+)$", re.IGNORECASE)
 
+# Slack names recorded voice messages audio_message*.mp4, and sends them with
+# a video/mp4 mimetype even though there is no video track.
+_VOICE_FILE_NAME_RE = re.compile(r"(audio|voice)[_\- ]?message", re.IGNORECASE)
+
 # Slack sends a few of these; others (edits, deletes, joins) are not prompts.
 _ACCEPTED_SUBTYPES = (None, "file_share")
 
@@ -626,6 +630,57 @@ class SlackClient:
                          "mime_type": f.get("mimetype")}], False
         return None, bool(files)
 
+    @staticmethod
+    def _audio(files) -> Optional[dict]:
+        """The first readable audio clip in a message's files, if any.
+
+        Slack has no separate "voice" event. Worse, it records voice messages
+        as MP4 files with ``video/mp4`` even though there is no video track, so
+        a mimetype check for ``audio/*`` silently misses every voice clip (the
+        same bug other Slack clients report). The signals used here are the
+        audio mimetype, ``media_display_type == "audio"``, the
+        ``audio_wave_samples`` waveform Slack attaches, an audio filetype, and
+        the ``audio_message*.mp4`` name Slack gives recorded clips.
+
+        The returned shape is the one ``TelegramMonitor._accept_voice`` already
+        consumes, with ``file_id`` holding the private download URL (the same
+        convention ``_photo`` and ``download_photo`` use).
+        """
+        for f in files or []:
+            if not isinstance(f, dict):
+                continue
+            mime = str(f.get("mimetype") or "").lower()
+            url = f.get("url_private_download")
+            if not url or f.get("mode") == "external":
+                continue
+            filetype = str(f.get("filetype") or "").lower()
+            name = str(f.get("name") or f.get("title") or "")
+            is_audio = (
+                mime.startswith("audio/")
+                or str(f.get("media_display_type") or "").lower() == "audio"
+                or isinstance(f.get("audio_wave_samples"), list)
+                or filetype in {"m4a", "mp3", "ogg", "wav"}
+                or (filetype in {"mp4", "webm"} and bool(_VOICE_FILE_NAME_RE.search(name)))
+            )
+            if not is_audio:
+                continue
+            # The bytes are audio-only; the server derives the upload format
+            # from the mimetype, so do not hand it a video/* type.
+            if mime.startswith("video/"):
+                mime = "audio/" + mime.split("/", 1)[1]
+            try:
+                duration = int(f.get("duration_ms") or 0) // 1000 or int(f.get("duration") or 0)
+            except (TypeError, ValueError):
+                duration = 0
+            return {
+                "file_id": url,
+                "file_size": f.get("size") or 0,
+                "mime_type": mime or "audio/mp4",
+                "file_name": f.get("name") or "audio",
+                "duration": duration,
+            }
+        return None
+
     def _message_update(self, event: dict) -> Optional[dict]:
         if event.get("type") != "message" or event.get("subtype") not in _ACCEPTED_SUBTYPES:
             return None
@@ -646,10 +701,16 @@ class SlackClient:
         }
         text = normalize_command(from_slack_text(event.get("text") or "")).strip()
         photo, unreadable = self._photo(event.get("files"))
+        audio = self._audio(event.get("files"))
         if photo:
             message["photo"] = photo
             message["caption"] = text
-        elif unreadable:
+        elif audio:
+            # The clip wins over a caption: Slack sometimes fills `text` for
+            # an audio message, and a voice note with no useful caption is the
+            # normal case. This matches Telegram's voice path.
+            message["voice"] = audio
+        elif unreadable and not audio:
             message["document"] = {}
         elif text:
             message["text"] = text
@@ -692,7 +753,7 @@ SLACK_TEXTS = {
                            "for a new one."),
     "INBOUND_HELP": (
         "Send a message and Cortex runs it as a prompt. A picture works too: its text "
-        "becomes the prompt.\n"
+        "becomes the prompt. A voice clip is transcribed first.\n"
         "status   what Cortex is doing now\n"
         "screenshot   a picture of Cortex right now, even during a run\n"
         "help   this message\n"
@@ -703,7 +764,7 @@ SLACK_TEXTS = {
                              "what it is doing."),
     "INBOUND_QUEUE_FULL_REPLY": ("{limit} prompts are already waiting. This one was not kept - "
                                  "send it again once one of them has run."),
-    "INBOUND_MEDIA_REPLY": ("Only text and pictures reach Cortex. Other files, voice clips and "
+    "INBOUND_MEDIA_REPLY": ("Only text, pictures and voice clips reach Cortex. Other files and "
                             "video are not read. Send the request as text."),
     "QUESTION_FOOTER_LOCAL_ONLY": ("Answer in Cortex. To answer from here, turn on Allow prompts "
                                    "in Settings, Slack."),
