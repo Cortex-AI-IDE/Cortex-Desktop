@@ -317,6 +317,69 @@ else:
     except ImportError:
         log.warning("python-dotenv not installed")
 
+def _running_exe_names() -> set:
+    """Every running executable name, lowercased, without spawning a process.
+
+    Returns:
+        The names from a Toolhelp32 snapshot.
+
+    Raises:
+        OSError: the snapshot failed or enumerated implausibly few processes.
+            Callers must treat that as "cannot tell", never as "no process".
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class _Entry(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_void_p),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # Without these, ctypes truncates the 64-bit HANDLE to a C int and the
+    # INVALID_HANDLE_VALUE check below can never match.
+    k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Entry)]
+    k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_Entry)]
+    k32.CloseHandle.argtypes = [ctypes.c_void_p]
+
+    invalid = ctypes.c_void_p(-1).value
+    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)  # TH32CS_SNAPPROCESS
+    if snap in (None, invalid):
+        raise OSError(ctypes.get_last_error(), "process snapshot failed")
+    names: set = set()
+    entry = _Entry()
+    entry.dwSize = ctypes.sizeof(_Entry)
+    error_no_more_files = 18  # the only clean way for the walk to end
+    try:
+        if not k32.Process32FirstW(snap, ctypes.byref(entry)):
+            raise OSError(ctypes.get_last_error(), "Process32FirstW failed")
+        while True:
+            names.add(entry.szExeFile.lower())
+            if not k32.Process32NextW(snap, ctypes.byref(entry)):
+                code = ctypes.get_last_error()
+                if code != error_no_more_files:
+                    raise OSError(code, "process walk stopped early")
+                break
+    finally:
+        k32.CloseHandle(snap)
+    # A live Windows session always has far more than this. A short list means
+    # the walk broke partway, and returning it would silently skip the kill.
+    if len(names) < 10:
+        raise OSError(0, f"implausible process count: {len(names)}")
+    return names
+
+
 # Kill orphaned Chromium processes BEFORE QApplication creation: Qt starts the
 # Chromium process manager during init, and leftover orphans conflict with the
 # new ones, causing access violations/heap corruption on second launch.
@@ -325,6 +388,15 @@ if sys.platform == 'win32':
         import subprocess as _sp
         # Kill ALL orphaned Chromium/QtWebEngine processes
         for _proc in ("QtWebEngineProcess.exe",):
+            # Spawning taskkill costs 150-280 ms even when nothing matches, so
+            # read the process table first (5 ms) and spawn only for a real orphan.
+            try:
+                _is_orphan = _proc.lower() in _running_exe_names()
+            except Exception:
+                _is_orphan = True  # cannot tell: keep the unconditional kill
+            if not _is_orphan:
+                log.debug("[startup] no orphaned %s, taskkill skipped", _proc)
+                continue
             _result = _sp.run(
                 ["taskkill", "/F", "/IM", _proc],
                 capture_output=True, text=True, timeout=8,

@@ -6,12 +6,34 @@ Outputs a timeline of every phase with millisecond deltas.
 """
 
 import os
+import sys
 import time
-import logging
 
-log = logging.getLogger("startup_profiler")
+from src.utils.logger import get_logger
 
-_enabled = os.environ.get("CORTEX_PROFILE_STARTUP", "0") == "1"
+log = get_logger("startup_profiler")
+
+
+def _flag() -> bool:
+    """True when startup profiling is requested.
+
+    The environment is checked first, then the User registry. A restart
+    spawned from an already-running shell inherits that shell's environment,
+    so setx never reaches the new process and profiling silently stays off.
+    """
+    if os.environ.get("CORTEX_PROFILE_STARTUP") == "1":
+        return True
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            return winreg.QueryValueEx(key, "CORTEX_PROFILE_STARTUP")[0] == "1"
+    except OSError:
+        return False
+
+
+_enabled = _flag()
 _start_time = time.perf_counter()
 _last_checkpoint = _start_time
 _checkpoints = []
@@ -60,5 +82,5 @@ def summary() -> str:
         lines.append(f"  {label}: {delta:.0f}ms")
     lines.append("=" * 60)
     result = "\n".join(lines)
-    log.debug(result)
+    log.info(result)
     return result
