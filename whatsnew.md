@@ -20,6 +20,11 @@ Cortex 3.0.84
 
 - Fewer false permission popups: a read-only search that merely mentions a risky word no longer raises "Permission Required". The reasoning-loop detector also catches short loops that repeat a few lines three times, so Cortex stops and asks instead of circling for minutes.
 
+Cortex 3.0.87
+
+- Existing provider API keys are migrated to the shared settings on first launch, so Cortex CLI can use keys that were saved before 3.0.86. Previously only keys saved after 3.0.86 were mirrored, which left the CLI showing "needs key" for MiMo, Qwen and other providers.
+- Values shorter than 8 characters are ignored during that migration, so a stale one-character vault entry cannot be shared as a key.
+
 Cortex 3.0.86
 
 - Existing provider API keys are copied to the shared settings on first launch, so Cortex CLI can use keys that were saved before this release.

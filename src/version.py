@@ -5,7 +5,7 @@ already drifted, so the API sent a stale X-Cortex-Version. Read it here.
 """
 from __future__ import annotations
 
-VERSION = "3.0.86"
+VERSION = "3.0.87"
 
 
 def to_msix_version(version: str = VERSION) -> str:
