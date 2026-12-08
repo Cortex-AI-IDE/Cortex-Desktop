@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from src.core.secret_refs import resolve_values, secure_mcp_file
 from src.utils.logger import get_logger
 
 log = get_logger("mcp_manager")
@@ -772,6 +773,8 @@ class MCPManager:
         configs: Dict[str, McpServerConfig] = {}
         for path, src in _foreign_global_configs():
             configs.update(self._read_config(path, "global", src))
+        # Secrets pasted into our global file move to Credential Manager first.
+        secure_mcp_file(GLOBAL_CONFIG)
         configs.update(self._read_config(GLOBAL_CONFIG, "global"))
         # Restricted Mode (src/core/workspace_trust.py): an untrusted folder's
         # servers are neither started nor offered for approval.
@@ -789,13 +792,9 @@ class MCPManager:
         if path is None:
             raise RuntimeError("No project open for project-scope MCP config")
         path.parent.mkdir(parents=True, exist_ok=True)
-        # Only servers that live in OUR file are written back. A server
-        # inherited from another tool stays in its own file; copying it here
-        # would fork the config and let the two drift apart.
-        #
-        # Shared state v1: keep top-level keys we do not own (the CLI's
-        # `cortex` label block, a future `version`, anything else). Dropping
-        # them would make the other client rewrite the file on every save.
+        # Only servers from OUR file are written back (copying another tool's
+        # would fork it). Top-level keys we do not own, like the CLI's `cortex`
+        # block, are kept so the other client does not rewrite the file.
         try:
             existing = json.loads(path.read_text(encoding="utf-8"))
             data = existing if isinstance(existing, dict) else {}
@@ -806,6 +805,8 @@ class MCPManager:
         tmp = str(path) + ".tmp"
         Path(tmp).write_text(json.dumps(data, indent=2), encoding="utf-8")
         os.replace(tmp, path)
+        if scope == "global":
+            secure_mcp_file(path)
 
     def _save_all(self, configs: Dict[str, McpServerConfig]) -> None:
         self._write_scope("global", configs)
@@ -994,7 +995,7 @@ class MCPManager:
             params = StdioServerParameters(
                 command=_resolve_command(cfg.command),
                 args=_launch_args(cfg, self._project_root),
-                env=_server_environment(cfg.env),
+                env=_server_environment(resolve_values(cfg.env)),
                 cwd=_server_cwd(self._project_root),
             )
             # errlog needs a real OS fd: stdio_client defaults to sys.stderr, but frozen
@@ -1006,7 +1007,7 @@ class MCPManager:
                     yield read, write
         elif transport == "sse":
             from mcp.client.sse import sse_client
-            async with sse_client(cfg.url, headers=cfg.headers or None,
+            async with sse_client(cfg.url, headers=resolve_values(cfg.headers) or None,
                                   timeout=self.CONNECT_TIMEOUT) as (read, write):
                 yield read, write
         else:
@@ -1014,7 +1015,7 @@ class MCPManager:
             from mcp.client.streamable_http import (create_mcp_http_client,
                                                     streamable_http_client)
             async with create_mcp_http_client(
-                    headers=cfg.headers or None,
+                    headers=resolve_values(cfg.headers) or None,
                     timeout=httpx.Timeout(self.CONNECT_TIMEOUT, read=300.0)) as client:
                 async with streamable_http_client(cfg.url, http_client=client) as (read, write, _):
                     yield read, write

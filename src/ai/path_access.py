@@ -128,8 +128,10 @@ def _cortex_home() -> str:
 # 2 or "Allow always" says, and with no project open too.
 
 # Never read or written by the agent: the session token, the encrypted key
-# vault and what unlocks it, and the single-instance IPC key.
-_SECRET_FILES = frozenset({"auth.json", "keys.enc", "keys.hmac", "keys.salt", "instance.key"})
+# vault and what unlocks it, the single-instance IPC key, and a secrets.json
+# left by builds before keys moved to Credential Manager.
+_SECRET_FILES = frozenset({"auth.json", "keys.enc", "keys.hmac", "keys.salt", "instance.key",
+                           "secrets.json"})
 # Readable, but changed only when the user asks for that exact file in the
 # chat: which MCP servers start, what runs without asking, which folders are
 # trusted, and the settings.
@@ -145,6 +147,12 @@ _PROTECTED_IN_COMMAND = re.compile(
 _REDIRECT = re.compile(r"(?<![\d&])>{1,2}(?!&)")
 # Distinctive enough to catch without the folder name (`cd ~/.cortex; type keys.enc`).
 _SECRET_NAME_ANYWHERE = re.compile(r"\b(keys\.(?:enc|hmac|salt)|instance\.key)\b", re.I)
+# Reads of Cortex's own Credential Manager entries, where the keys now live.
+_CREDENTIAL_READ = re.compile(
+    r"\b(cortex_\w+_api_key|cortex_master_secret|Get-StoredCredential|win32cred\.CredRead\w*|"
+    r"keyring\.get_password|PasswordVault)\b|(?:Add-Type|DllImport)[\s\S]*\bCred(?:Read|Enumerate)",
+    re.I,
+)
 
 
 def _cortex_homes() -> List[str]:
@@ -160,7 +168,7 @@ def _protected_kind(k: str) -> Optional[str]:
     if os.path.dirname(k) not in _cortex_homes():
         return None
     name = os.path.basename(k).lower()
-    if name in _SECRET_FILES:
+    if name in _SECRET_FILES or name.startswith("secrets.json"):
         return "secret"
     if name in _CONTROL_FILES:
         return "control"
@@ -365,6 +373,9 @@ class PathAccess:
         builds the name at run time is not caught, which is why the file
         tools themselves refuse these paths too.
         """
+        m = _CREDENTIAL_READ.search(command)
+        if m:
+            return _secret_reason(f"Windows Credential Manager ({m.group(0)[:40]})")
         m = _SECRET_NAME_ANYWHERE.search(command)
         if m:
             return _secret_reason(m.group(1))

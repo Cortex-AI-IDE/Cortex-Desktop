@@ -817,6 +817,11 @@ def main():
         _saved_theme = _get_settings().theme or "dark"
     except Exception:
         _saved_theme = "dark"
+    try:
+        from src.core.file_acl import restrict_in_background
+        restrict_in_background()
+    except Exception as exc:
+        _bootstrap_warn("file_acl", exc)
     if _saved_theme == "system":
         try:
             from src.config.theme_manager import _detect_system_theme

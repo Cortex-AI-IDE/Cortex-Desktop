@@ -4,11 +4,11 @@ The contract lives in SHARED_STATE.md at the workspace root. Desktop already
 owned `settings.json`; this module adds the cross-client files:
 
   ~/.cortex/remote.json          Telegram/Slack settings, pairing, recipients
-  ~/.cortex/secrets.json         remote-channel tokens, mode 0600
   ~/.cortex/locks/<channel>.lock which process runs the bridge
 
-Tokens stay in KeyManager as the primary copy and are mirrored to the 0600
-file so a CLI without keyring access can read them.
+Tokens and provider keys live only in the OS credential store (KeyManager);
+the CLI reads the same Windows Credential Manager entries. A secrets.json left
+by an older build is moved there and deleted on start.
 
 Nothing here touches the GUI and nothing raises into callers: a damaged shared
 file must never stop Desktop from starting.
@@ -245,7 +245,7 @@ def pull_preferences_into_settings(settings, force: bool = False) -> None:
 
 
 # ---------------------------------------------------------------------------
-# secrets.json and KeyManager
+# secrets: OS credential store via KeyManager
 # ---------------------------------------------------------------------------
 
 
@@ -263,36 +263,42 @@ def _keyring_enabled() -> bool:
     return os.environ.get("CORTEX_DISABLE_KEYRING", "") != "1"
 
 
-def read_secret(channel: str, kind: str) -> Optional[str]:
-    """KeyManager first, then the 0600 shared file (CLI may have written it)."""
-    provider = _provider(channel, kind)
-    if provider and _keyring_enabled():
-        try:
-            value = _key_manager().get_key(provider)
-            if value:
-                return value.strip()
-        except Exception as exc:
-            log.debug("[SharedState] keyring read failed: %s", exc)
+def _file_section(channel: str) -> dict:
     file = _read_json(_paths()["secrets"], {})
-    section = (file or {}).get(channel) or {}
-    value = section.get(kind)
-    return value.strip() if isinstance(value, str) and value.strip() else None
+    section = (file or {}).get(channel) if isinstance(file, dict) else None
+    return dict(section) if isinstance(section, dict) else {}
+
+
+def read_secret(channel: str, kind: str) -> Optional[str]:
+    """Read from the credential store, bypassing KeyManager's cache: the CLI
+    writes the same entries. CORTEX_DISABLE_KEYRING=1 (tests) keeps the file."""
+    if not _keyring_enabled():
+        value = _file_section(channel).get(kind)
+        return value.strip() if isinstance(value, str) and value.strip() else None
+    provider = _provider(channel, kind)
+    if not provider:
+        return None
+    try:
+        value = _key_manager().get_key(provider, force_refresh=True)
+    except Exception as exc:
+        log.debug("[SharedState] keyring read failed: %s", exc)
+        return None
+    return value.strip() if value else None
 
 
 def write_secret(channel: str, kind: str, value: str) -> None:
     clean = (value or "").strip()
     if not clean:
         return
-    file = _read_json(_paths()["secrets"], {})
-    if not isinstance(file, dict):
-        file = {}
-    section = dict(file.get(channel) or {})
-    section[kind] = clean
-    file[channel] = section
-    file["version"] = SCHEMA_VERSION
-    _write_json_atomic(_paths()["secrets"], file)
+    if not _keyring_enabled():
+        file = _read_json(_paths()["secrets"], {})
+        file = file if isinstance(file, dict) else {}
+        file[channel] = {**_file_section(channel), kind: clean}
+        file["version"] = SCHEMA_VERSION
+        _write_json_atomic(_paths()["secrets"], file)
+        return
     provider = _provider(channel, kind)
-    if provider and _keyring_enabled():
+    if provider:
         try:
             _key_manager().store_key(provider, clean)
         except Exception as exc:
@@ -301,11 +307,11 @@ def write_secret(channel: str, kind: str, value: str) -> None:
 
 def clear_secret(channel: str, kind: str) -> None:
     file = _read_json(_paths()["secrets"], {})
-    if isinstance(file, dict):
-        section = dict(file.get(channel) or {})
+    if isinstance(file, dict) and kind in _file_section(channel):
+        section = _file_section(channel)
         section.pop(kind, None)
         file[channel] = section
-        _write_json_atomic(_paths()["secrets"], file)
+        _write_or_remove_secrets(file)
     provider = _provider(channel, kind)
     if provider and _keyring_enabled():
         try:
@@ -314,28 +320,7 @@ def clear_secret(channel: str, kind: str) -> None:
             log.debug("[SharedState] keyring delete failed: %s", exc)
 
 
-def migrate_secrets() -> None:
-    """First v1 run: copy KeyManager tokens into secrets.json."""
-    if _paths()["secrets"].exists():
-        return
-    if not _keyring_enabled():
-        return
-    for (channel, kind), provider in _SECRET_PROVIDER.items():
-        try:
-            value = _key_manager().get_key(provider)
-        except Exception:
-            value = None
-        if value:
-            write_secret(channel, kind, value)
-    log.info("[SharedState] migrated remote tokens to secrets.json")
-
-
-# ---------------------------------------------------------------------------
-# provider API keys (BYOK)
-# ---------------------------------------------------------------------------
-
-# Desktop provider names that are model vendors. Internal keys (telegram,
-# slack_*, serpapi, brave, master_secret) are never mirrored.
+# Model-vendor provider names. secrets.json may hold these from the CLI.
 PROVIDER_KEY_NAMES = frozenset({
     "mimo", "deepseek", "openai", "openrouter",
     "alibaba", "siliconflow", "google", "anthropic",
@@ -348,70 +333,66 @@ def _canonical_provider(provider: str) -> str:
     return _PROVIDER_ALIASES.get(provider, provider)
 
 
-def _provider_secrets() -> dict:
-    file = _read_json(_paths()["secrets"], {})
-    value = (file or {}).get("providers") if isinstance(file, dict) else None
-    return dict(value) if isinstance(value, dict) else {}
-
-
-def read_provider_key_file(provider: str) -> Optional[str]:
-    """The 0600-file copy of a model-provider key (CLI may have written it)."""
-    name = _canonical_provider(provider)
-    if name not in PROVIDER_KEY_NAMES:
-        return None
-    value = _provider_secrets().get(name)
-    return value.strip() if isinstance(value, str) and value.strip() else None
-
-
-MIN_PROVIDER_KEY_LENGTH = 8
-
-
-def write_provider_key_file(provider: str, api_key: str) -> None:
-    """Mirror a provider key into secrets.json for a keyring-less CLI."""
-    name = _canonical_provider(provider)
-    clean = (api_key or "").strip()
-    if name not in PROVIDER_KEY_NAMES or len(clean) < MIN_PROVIDER_KEY_LENGTH:
+def _write_or_remove_secrets(file: dict) -> None:
+    """Rewrite secrets.json, or delete it once nothing secret is left."""
+    left = {k: v for k, v in file.items() if k != "version" and v not in (None, "", {}, [])}
+    path = _paths()["secrets"]
+    if left:
+        _write_json_atomic(path, {**file, "version": SCHEMA_VERSION})
         return
-    file = _read_json(_paths()["secrets"], {})
-    if not isinstance(file, dict):
-        file = {}
-    providers = dict(file.get("providers") or {})
-    providers[name] = clean
-    file["providers"] = providers
-    file["version"] = SCHEMA_VERSION
-    _write_json_atomic(_paths()["secrets"], file)
+    try:
+        path.unlink()
+    except FileNotFoundError:
+        pass
 
 
-def clear_provider_key_file(provider: str) -> None:
-    name = _canonical_provider(provider)
-    file = _read_json(_paths()["secrets"], {})
-    if not isinstance(file, dict):
-        return
-    providers = dict(file.get("providers") or {})
-    providers.pop(name, None)
-    file["providers"] = providers
-    _write_json_atomic(_paths()["secrets"], file)
+def _move_to_store(km, name: str, value: Any) -> bool:
+    """Store `value` and confirm it reads back from the OS store itself (the
+    CLI cannot read the encrypted vault). True means the plain copy may go."""
+    clean = value.strip() if isinstance(value, str) else ""
+    if not clean:
+        return True
+    try:
+        if km.get_os_store_key(name) != clean:
+            km.store_key(name, clean)
+        return km.get_os_store_key(name) == clean
+    except Exception as exc:
+        log.warning("[SharedState] could not move %s into the credential store: %s", name, exc)
+        return False
 
 
-def migrate_provider_keys() -> None:
-    """Copy existing KeyManager provider keys into secrets.json once per run.
+def migrate_plaintext_secrets() -> None:
+    """Move secrets.json into the OS credential store and delete it.
 
-    The CLI has no OS keyring helper on every platform (this machine has no
-    `secret-tool`), so the 0600 file is its only view. Keys saved before 3.0.86
-    were never mirrored; this fills that gap without asking the user to re-enter
-    them.
+    Desktop mirrored the store into this file and older CLIs wrote pasted keys
+    to it, so a value that differs from the store is the newer one. A value
+    leaves the file only after it reads back from the store.
     """
-    if not _keyring_enabled():
+    path = _paths()["secrets"]
+    if not _keyring_enabled() or not path.exists():
+        return
+    file = _read_json(path, None)
+    if not isinstance(file, dict):
         return
     km = _key_manager()
-    for name in sorted(PROVIDER_KEY_NAMES):
-        try:
-            value = km.get_key(name)
-        except Exception as exc:
-            log.debug("[SharedState] provider-key migration skipped for %s: %s", name, exc)
-            continue
-        if value:
-            write_provider_key_file(name, value)
+    remaining = dict(file)
+    for (channel, kind), provider in _SECRET_PROVIDER.items():
+        section = remaining.get(channel)
+        if isinstance(section, dict) and kind in section and _move_to_store(km, provider, section[kind]):
+            remaining[channel] = {k: v for k, v in section.items() if k != kind}
+    providers = file.get("providers")
+    if isinstance(providers, dict):
+        left = {}
+        for name, value in providers.items():
+            canon = _canonical_provider(str(name))
+            if canon not in PROVIDER_KEY_NAMES or not _move_to_store(km, canon, value):
+                left[name] = value
+        remaining["providers"] = left
+    _write_or_remove_secrets(remaining)
+    if path.exists():
+        log.warning("[SharedState] secrets.json still holds values the credential store did not take")
+    else:
+        log.info("[SharedState] moved secrets.json into the credential store")
 
 
 # ---------------------------------------------------------------------------

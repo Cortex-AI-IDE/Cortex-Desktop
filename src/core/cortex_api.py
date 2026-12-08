@@ -119,6 +119,11 @@ def _write_secret_text(path: Path, text: str) -> None:
     with fh:
         fh.write(text)
     _restrict_existing(path)
+    try:
+        from src.core.file_acl import restrict_in_background
+        restrict_in_background(path)
+    except Exception as e:
+        log.debug(f"[CortexAPI] ACL restrict skipped: {e}")
 
 
 # Device id + "signed out" note: an account may be signed in on two desktops

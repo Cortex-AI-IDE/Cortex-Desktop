@@ -611,14 +611,13 @@ def get_settings() -> Settings:
     global _settings
     if _settings is None:
         _settings = Settings()
-        # Shared state v1: seed remote.json/secrets.json from this install,
-        # then overlay whatever the other client wrote. Failures are silent:
+        # Shared state v1: seed remote.json, move secrets.json into the
+        # credential store, then overlay what the other client wrote. Failures are silent:
         # a damaged shared file must never stop Desktop from starting.
         try:
             from src.core import shared_state
             shared_state.migrate_from_settings(_settings._data)
-            shared_state.migrate_secrets()
-            shared_state.migrate_provider_keys()
+            shared_state.migrate_plaintext_secrets()
             shared_state.pull_remote_into_settings(_settings)
             shared_state.pull_preferences_into_settings(_settings, force=True)
         except Exception as exc:
