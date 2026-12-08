@@ -18,8 +18,15 @@ from typing import Iterable, Optional
 from src.config.settings import get_settings
 from src.core.key_manager import get_key_manager
 from src.services.telegram_config import (
-    EVENTS, PAIR_EXPIRY_OPTIONS, TelegramConfig as SlackConfig, _normalize_expiry,
-    _normalize_max_chars, _normalize_time, _read_events,
+    EVENTS,
+    PAIR_EXPIRY_OPTIONS,
+    _normalize_expiry,
+    _normalize_max_chars,
+    _normalize_time,
+    _read_events,
+)
+from src.services.telegram_config import (
+    TelegramConfig as SlackConfig,
 )
 
 log = logging.getLogger("slack_config")

@@ -32,8 +32,17 @@ from typing import Callable, Optional
 from . import slack_config
 from .slack_format import MAX_SLACK_TEXT, escape, from_slack_text, to_mrkdwn
 from .telegram_monitor import (
-    ACK_EMOJI, CONFIRM_EMOJI, MAX_ATTEMPTS, MAX_RETRY_AFTER_S, PAIR_LEN, TelegramMonitor,
-    TransportError, _ssl_context, _subscription_verdict, chunk_text, clip,
+    ACK_EMOJI,
+    CONFIRM_EMOJI,
+    MAX_ATTEMPTS,
+    MAX_RETRY_AFTER_S,
+    PAIR_LEN,
+    TelegramMonitor,
+    TransportError,
+    _ssl_context,
+    _subscription_verdict,
+    chunk_text,
+    clip,
 )
 
 log = logging.getLogger("slack_monitor")
@@ -197,7 +206,7 @@ class FrameReader:
                     return False
                 deadline = deadline or time.monotonic() + self.MID_FRAME_DEADLINE_S
                 if time.monotonic() > deadline:
-                    raise ConnectionError("frame stalled")
+                    raise ConnectionError("frame stalled") from None
                 continue
             if not chunk:
                 raise ConnectionError("closed by peer")
