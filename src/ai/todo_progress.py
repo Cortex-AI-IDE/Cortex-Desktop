@@ -12,7 +12,74 @@ ends with the user's Continue button. No Qt, no bridge, so it is testable.
 
 from __future__ import annotations
 
-from typing import Iterable, Mapping
+import re
+from typing import Iterable, List, Mapping
+
+# Shell commands that only read. Anything not recognised counts as a change, so
+# a real edit made through the shell never looks like a stall.
+_READ_HEAD = re.compile(
+    r"^(?:ls|dir|cat|type|head|tail|wc|find|grep|rg|findstr|sls|echo|pwd|whoami|which|where"
+    r"|test-path|resolve-path|out-string|write-output|write-host|where-object|sort-object"
+    r"|get-[a-z]+|select-[a-z]+|measure-[a-z]+|format-[a-z]+)(?:\s|$)")
+_GIT_READ = re.compile(r"^git\s+(?:status|log|diff|show|branch|remote|rev-parse|ls-files"
+                       r"|blame|grep|stash\s+list|tag)(?:\s|$)")
+_GIT_CHANGE_WORDS = {"-d", "-D", "-m", "-M", "-f", "add", "remove", "rm", "rename",
+                     "set-url", "prune", "delete", "drop", "pop", "apply"}
+_SETUP = re.compile(r"^(?:cd|set-location|sl|push-location|pushd|popd|pop-location)(?:\s|$)")
+_PY_INLINE = re.compile(r"^(?:python3?|py)(?:\.exe)?\s+-c\s")
+_PY_WRITES = (".write(", "write_text", "write_bytes", ".save(", "to_csv", "to_excel",
+              "to_json", "to_parquet", "dump(", "remove(", "unlink", "rmtree", "rename(",
+              "replace(", "mkdir", "makedirs", "shutil", "subprocess", "os.system",
+              "truncate", "'w'", '"w"', "'a'", '"a"', "'wb'", '"wb"', "mode=")
+_NULL_REDIRECTS = re.compile(r"\d?>\s*(?:&\d|\$null|/dev/null|nul)\b", re.IGNORECASE)
+
+
+def _split_outside_quotes(command: str) -> List[str]:
+    """Split on ; | & and newlines that are not inside quotes."""
+    parts: List[str] = []
+    buf: List[str] = []
+    quote = ""
+    for ch in command:
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = ""
+        elif ch in "'\"":
+            quote = ch
+            buf.append(ch)
+        elif ch in ";|&\n":
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _segment_reads_only(seg: str) -> bool:
+    low = seg.lower()
+    if _SETUP.match(low):
+        return True
+    if _PY_INLINE.match(low):
+        return not any(w in low for w in _PY_WRITES)
+    unquoted = re.sub(r"\"[^\"]*\"|'[^']*'", "", seg)
+    if ">" in unquoted:
+        return False
+    if _GIT_READ.match(low):
+        return not (_GIT_CHANGE_WORDS & set(unquoted.split()[2:]))
+    if _READ_HEAD.match(low):
+        return " -delete" not in low and "-exec" not in low
+    return False
+
+
+def shell_changes_nothing(command: str) -> bool:
+    """True when every part of a shell command only reads (ls, Get-Content,
+    git status, python -c that writes nothing...). A read-only command is not
+    progress: log 2026-12-08 06:04 shows `python -c "...load_workbook..."`
+    resetting the stale counter, so a stuck run got three more cycles."""
+    # Drop 2>&1 and > $null first: the & in 2>&1 would otherwise split the command.
+    parts = _split_outside_quotes(_NULL_REDIRECTS.sub("", command or ""))
+    return bool(parts) and all(_segment_reads_only(p) for p in parts)
 
 
 def next_stale_count(prev: int, *, content_same: bool, count_same: bool,
@@ -23,7 +90,8 @@ def next_stale_count(prev: int, *, content_same: bool, count_same: bool,
         prev: the counter after the previous cycle (0 on the first).
         content_same: the open todos read the same as last cycle.
         count_same: no fewer todos are open than last cycle.
-        mutations: successful Write/Edit/Bash/MCP actions this cycle.
+        mutations: successful Write/Edit/MCP actions and shell commands
+            that can change something, this cycle.
     """
     if mutations > 0:
         return 0

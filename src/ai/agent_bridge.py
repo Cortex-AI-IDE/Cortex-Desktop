@@ -86,7 +86,12 @@ _READ_ONLY_VERB_PREFIXES = (
 
 
 _BLOCKED_TAG = " ⚠️ [BLOCKED: No mutations, do actual work first]"
-_USER_WAIT_PREFIXES = ("ask ", "ask the user", "ask user", "wait for", "get user", "get approval")
+_USER_WAIT_PREFIXES = ("ask ", "ask the user", "ask user", "wait for", "waiting for",
+                       "waiting on", "await ", "get user", "get approval")
+# "Await ERP sync code..." and "...; otherwise request the missing inputs" kept
+# a run auto-continuing for minutes in the wrong project (log 2026-12-08 06:03).
+_USER_WAIT_PHRASES = ("user approval", "otherwise request", "request the missing",
+                      "switch to the correct project", "open the correct project")
 
 # run_command payload caps. The command used to be sliced to 200 chars before it
 # reached the UI, so a multi-line PowerShell block was unreadable on its card.
@@ -152,7 +157,14 @@ def _todo_waits_for_user(content: str) -> bool:
     """True for a todo only the user can move ("Ask user approval, then push").
     It never gets a file edit, so it must not count as a stalled task."""
     text = (content or "").replace(_BLOCKED_TAG, "").strip().lower()
-    return text.startswith(_USER_WAIT_PREFIXES) or "user approval" in text
+    return text.startswith(_USER_WAIT_PREFIXES) or any(p in text for p in _USER_WAIT_PHRASES)
+
+
+def _todo_checkbox(status: str) -> str:
+    """Checkpoint mark for a todo status. Todos are stored as COMPLETE; reading
+    only COMPLETED listed finished work as open after Resume (log 2026-12-08)."""
+    return {"COMPLETE": "[x]", "COMPLETED": "[x]", "IN_PROGRESS": "[~]",
+            "CANCELLED": "[-]"}.get(str(status or "").upper(), "[ ]")
 
 
 def _todo_is_implementation(content: str) -> bool:
@@ -4532,6 +4544,12 @@ class CortexAgentBridge(QObject):
             "Cortex's own folder (~/.cortex) and files the user gives by writing their path in "
             "the chat: read those, and change them only when the user asks for a change. Do not "
             "search other folders or the Cortex IDE source code."
+            "\nWrong project: if the request is about a different project, app or codebase than "
+            "the one in Project Root (you checked and its code is not here), do not plan it, "
+            "create todos or keep looking. Reply in two or three sentences: name the open "
+            "project, say the request seems to be for another project that you cannot read or "
+            "change from here, and ask the user to open that project (Open Folder) and send the "
+            "request again. Then stop."
         )
         try:
             _given = self._access.grants()
@@ -5285,7 +5303,7 @@ Required behavior:
             for t in self._current_todos:
                 status = str(t.get('status', 'pending')).upper()
                 content = t.get('content', t.get('activeForm', ''))
-                icon = {'COMPLETED': '[x]', 'IN_PROGRESS': '[~]', 'CANCELLED': '[-]'}.get(status, '[ ]')
+                icon = _todo_checkbox(status)
                 todo_lines.append(f"  {icon} {content}")
             parts.append("**Todo Progress:**\n" + "\n".join(todo_lines))
 
@@ -5699,13 +5717,13 @@ Required behavior:
             self._auto_continue_cycle = 0
             self._auto_continue_compacted = None
             self._last_cycle_session_mutations = self._session_progress_count
-            # ── Reset stale-tracking counters so manual Continue gives
-            #     the AI a clean slate rather than re-triggering the
-            #     staleness gate immediately on the next turn limit.
-            self._continue_cycle_count = 0
-            self._last_pending_ids = set()
-            if hasattr(self, '_last_pending_count'):
-                self._last_pending_count = 0
+            # A new request starts the stale count at zero. Resume keeps it: a stuck run that
+            # restarted at 0 on every Resume ran 5 more cycles of the same todo (log 2026-12-08).
+            if not (message or "").lstrip().startswith("Continue the task"):
+                self._continue_cycle_count = 0
+                self._last_pending_ids = set()
+                if hasattr(self, '_last_pending_count'):
+                    self._last_pending_count = 0
             # Reset verification-block counter on fresh user requests
             self._verification_block_count = 0
             # Reset verifying-phase turn counter on fresh user requests
@@ -6407,7 +6425,8 @@ Required behavior:
                     _reasoning_loop = ReasoningLoopDetector()
                     # Same idea for the answer text itself (src/ai/text_loop.py).
                     from src.ai.text_loop import TextLoopDetector, LOOP_NOTE as _TEXT_LOOP_NOTE
-                    _text_loop = TextLoopDetector()
+                    _text_loop = TextLoopDetector(narration=bool(active_tool_defs))
+                    _answer_looped = False
                     _has_received_content_or_tools = False
                     _thinking_budget_exceeded = False  # flag to prevent repeated warnings
                     try:
@@ -7000,18 +7019,16 @@ Required behavior:
                                     if _text_loop.feed(_clean):
                                         _cut = _text_loop.cut
                                         log.warning(
-                                            f"[BRIDGE] Answer loop on turn {turn + 1}: a "
-                                            f"{_text_loop.block}-char block repeated; stopping "
-                                            f"the stream and dropping {_cut} chars of copies")
+                                            f"[BRIDGE] Answer loop on turn {turn + 1} "
+                                            f"({_text_loop.kind}): a {_text_loop.block}-char "
+                                            f"block; stopping the stream and dropping {_cut} "
+                                            f"chars of copies")
                                         if 0 < _cut < len(turn_text):
                                             turn_text = turn_text[:-_cut]
                                         if 0 < _cut < len(full_response):
                                             full_response = full_response[:-_cut]
-                                        full_response += _TEXT_LOOP_NOTE
-                                        try:
-                                            self._safe_emit(self.response_chunk, _TEXT_LOOP_NOTE)
-                                        except Exception:
-                                            _swallow()
+                                        # The note comes after the stream: a retry gets its own.
+                                        _answer_looped = True
                                         break
                         # Harvest provider-reported usage for THIS call: real billed numbers (input incl.
                         # history/system/tools, output incl. args/reasoning, cached subset), replacing the
@@ -7254,6 +7271,22 @@ Required behavior:
                         "any reasoning to a few short lines."
                     )))
                     continue
+                # Answer loop with no tool call (MiMo 2026-12-08: turn 1 narrated a whole run with
+                # invented findings, then repeated one line). Drop that text from the saved answer
+                # and ask for the real step; once retries are used, end with the stop note.
+                if _answer_looped and not pending:
+                    if active_tool_defs and _loop_nudges < 2:
+                        _loop_nudges += 1
+                        log.warning(f"[BRIDGE] Turn {turn + 1} looped ({_text_loop.kind}) with no "
+                                    f"tool call, asking for the real step ({_loop_nudges}/2)")
+                        if turn_text and full_response.endswith(turn_text):
+                            full_response = full_response[:-len(turn_text)]
+                        from src.ai.text_loop import RETRY_NOTE, RETRY_PROMPT
+                        self._safe_emit(self.response_chunk, RETRY_NOTE)
+                        messages.append(PCM(role="user", content=RETRY_PROMPT))
+                        continue
+                    full_response += _TEXT_LOOP_NOTE
+                    self._safe_emit(self.response_chunk, _TEXT_LOOP_NOTE)
                 if not pending:
 # Task completion verification: AI cannot exit unless it made mutations, all todos
 # are complete, OR it's a legitimate informational response.
@@ -8878,8 +8911,12 @@ Required behavior:
                 self._safety.register_tool_result(tool_name, args, result.result)
             except Exception as _sg_err:
                 log.debug(f"[SAFETY] register_tool_result skipped: {_sg_err}")
-            if tool_name in ("Write", "Edit", "Bash", "PowerShell"):
+            if tool_name in ("Write", "Edit"):
                 self._session_progress_count += 1
+            elif tool_name in ("Bash", "PowerShell"):
+                from src.ai.todo_progress import shell_changes_nothing
+                if not shell_changes_nothing(str(args.get("command", "") or "")):
+                    self._session_progress_count += 1
             else:
                 from src.ai.mcp_context import is_mcp_action
                 if is_mcp_action(tool_name):
@@ -13712,7 +13749,9 @@ Required behavior:
             # PRESERVE reasoning_content: MiMo/DeepSeek thinking mode requires previous
             # assistants' reasoning_content passed back, or MiMo returns HTTP 400 "The
             # reasoning_content in the thinking mode must be passed back to the API."
-            _cm = ChatMessage(role="assistant", content=response)
+            from src.ai.run_history import history_text
+            _cm = ChatMessage(role="assistant",
+                              content=history_text(response, list(self._run_steps)))
             if self._last_turn_reasoning:
                 _cm.reasoning_content = self._last_turn_reasoning
                 self._last_turn_reasoning = ""  # Clear after use
