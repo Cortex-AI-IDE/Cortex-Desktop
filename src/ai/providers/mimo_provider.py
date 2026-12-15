@@ -80,10 +80,13 @@ class MimoProvider(BaseProvider):
 
             key = self._api_key or ""
             log.info(f"[MiMo] _detect_hosts: key_prefix='{key[:2]}**' key_len={len(key)}")
-            if key.startswith("tp-"):
-                self._primary_host = self._API_HOST_TP
+            if key.startswith(("tp-", "ttp-")):
+                # Token Plan servers are regional (Singapore, China, Europe):
+                # the one this key was found on, else Singapore until checked.
+                from src.ai.providers import endpoints
+                self._primary_host = endpoints.likely("mimo", key) or self._API_HOST_TP
                 self._fallback_host = self._API_HOST_SK
-                log.info(f"[MiMo] Token Plan key detected → primary={self._API_HOST_TP}")
+                log.info(f"[MiMo] Token Plan key detected → primary={self._primary_host}")
             elif key.startswith("sk-"):
                 self._primary_host = self._API_HOST_SK
                 self._fallback_host = self._API_HOST_TP
@@ -101,6 +104,18 @@ class MimoProvider(BaseProvider):
             )
         except Exception as e:
             log.error(f"[MiMo] _detect_hosts error: {e}")
+
+    def _ensure_endpoint(self) -> None:
+        """Find the regional Token Plan server for this key once, before its first request."""
+        if os.getenv("MIMO_API_HOST", "").strip() or not self._api_key:
+            return
+        from src.ai.providers import endpoints
+        found = endpoints.detect("mimo", self._api_key)
+        if found and found != self._primary_host:
+            log.info(f"[MiMo] using {found} for this key")
+            self._primary_host = found
+            self._current_host = found
+            self._fell_back = False
 
     def _try_fallback_host(self) -> bool:
         """Switch to the fallback API host. Returns True if fallback was applied.
@@ -237,6 +252,7 @@ class MimoProvider(BaseProvider):
                 return False
             if len(self._api_key) < 8:
                 return False
+            self._ensure_endpoint()
             
             import requests
             headers = {
@@ -396,6 +412,7 @@ class MimoProvider(BaseProvider):
             presence_penalty: -2.0 to 2.0.
             stop: Up to 4 stop sequences.
         """
+        self._ensure_endpoint()
         start_time = time.time()
 
         headers = {
@@ -602,6 +619,7 @@ class MimoProvider(BaseProvider):
                     stop: Optional[List[str]] = None,
                     **kwargs: Any) -> Generator[str, None, None]:
         """Stream chat completion from Mimo API using SSE."""
+        self._ensure_endpoint()
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",

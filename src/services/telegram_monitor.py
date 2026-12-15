@@ -1920,9 +1920,17 @@ class TelegramMonitor:
         while not (self._stop.is_set() or stop_event.is_set()):
             if shared is not None and not shared.owns_remote_lock(
                     self.CHANNEL.lower(), "desktop"):
-                self._log.info("[%s] another Cortex client took over; stopping",
+                # The CLI took over. Wait for it to let go, as at startup, so
+                # closing the CLI hands the bot back without a restart.
+                self._log.info("[%s] another Cortex client took over; waiting",
                                self.CHANNEL)
-                return
+                offset = None
+                while not (self._stop.is_set() or stop_event.is_set()):
+                    stop_event.wait(5.0)
+                    if shared.acquire_remote_lock(self.CHANNEL.lower(), "desktop").get("ok"):
+                        self._log.info("[%s] bridge is free again; resuming", self.CHANNEL)
+                        break
+                continue
             config = self._safe_config()
             pairing_wanted = self._pairing.pending() is not None
             inbound_wanted = bool(config.inbound_enabled and config.chat_id)

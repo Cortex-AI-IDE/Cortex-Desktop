@@ -557,6 +557,7 @@ class KeyManager:
             # Cache the key
             self._cache[provider] = api_key
             self._cache_ttl[provider] = datetime.now()
+            self._sync_cli_copy(provider, api_key)
             
             log.info(f"[KeyManager] Successfully stored key for {provider}")
             return True
@@ -745,8 +746,18 @@ class KeyManager:
             self._vault_cache = {}
         return self._vault_cache
     
+    @staticmethod
+    def _sync_cli_copy(provider: str, api_key: Optional[str]) -> None:
+        """Keep a CLI copy in ~/.cortex/secrets.json from going stale."""
+        try:
+            from src.core import shared_state
+            shared_state.sync_provider_file_copy(provider, api_key)
+        except Exception as e:
+            log.debug(f"[KeyManager] secrets.json sync skipped for {provider}: {e}")
+
     def delete_key(self, provider: str) -> bool:
         """Delete a stored API key from all backends."""
+        self._sync_cli_copy(provider, None)
         try:
             # Remove from cache
             if provider in self._cache:

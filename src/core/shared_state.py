@@ -19,7 +19,10 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import socket
+import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -361,6 +364,61 @@ def _move_to_store(km, name: str, value: Any) -> bool:
         return False
 
 
+_cli_store_access: Optional[bool] = None
+
+
+def cli_reads_credential_store() -> bool:
+    """Whether the CLI on this machine can read keys from the OS store.
+
+    The CLI reaches the Secret Service through secret-tool or, without it,
+    libsecret in the system Python. With neither, secrets.json is the only
+    place it can find a key, so that copy must stay.
+    """
+    global _cli_store_access
+    if _cli_store_access is not None:
+        return _cli_store_access
+    ok = True
+    if sys.platform.startswith("linux"):
+        ok = bool(shutil.which("secret-tool"))
+        if not ok:
+            python = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else shutil.which("python3")
+            if python:
+                probe = "import gi; gi.require_version('Secret', '1'); from gi.repository import Secret"
+                try:
+                    ok = subprocess.run([python, "-I", "-c", probe], capture_output=True,
+                                        timeout=5).returncode == 0
+                except Exception:
+                    ok = False
+    _cli_store_access = ok
+    return ok
+
+
+def sync_provider_file_copy(provider: str, value: Optional[str]) -> None:
+    """Keep a provider key already in secrets.json in step with Desktop.
+
+    Called after Desktop stores or deletes a key. Only an existing entry is
+    touched, so no new plain-text copy is ever created here.
+    """
+    name = _canonical_provider(provider)
+    file = _read_json(_paths()["secrets"], None)
+    if not isinstance(file, dict):
+        return
+    providers = file.get("providers")
+    if not isinstance(providers, dict):
+        return
+    present = [k for k in providers if _canonical_provider(str(k)) == name]
+    if not present:
+        return
+    clean = (value or "").strip()
+    for key in present:
+        if clean:
+            providers[key] = clean
+        else:
+            providers.pop(key, None)
+    file["providers"] = providers
+    _write_or_remove_secrets(file)
+
+
 def migrate_plaintext_secrets() -> None:
     """Move secrets.json into the OS credential store and delete it.
 
@@ -375,6 +433,20 @@ def migrate_plaintext_secrets() -> None:
     if not isinstance(file, dict):
         return
     km = _key_manager()
+    if not cli_reads_credential_store():
+        # Store the keys for Desktop, but keep the file: it is the CLI's only copy.
+        for (channel, kind), provider in _SECRET_PROVIDER.items():
+            section = file.get(channel)
+            if isinstance(section, dict) and kind in section:
+                _move_to_store(km, provider, section[kind])
+        providers = file.get("providers")
+        if isinstance(providers, dict):
+            for name, value in providers.items():
+                canon = _canonical_provider(str(name))
+                if canon in PROVIDER_KEY_NAMES:
+                    _move_to_store(km, canon, value)
+        log.info("[SharedState] the CLI cannot read the credential store here, so secrets.json is kept")
+        return
     remaining = dict(file)
     for (channel, kind), provider in _SECRET_PROVIDER.items():
         section = remaining.get(channel)

@@ -391,6 +391,7 @@ class SkillsManager:
         self.project_root: Optional[str] = project_root
         self._skills: Dict[str, SkillDefinition] = {}
         self._active_skills: Set[str] = set()
+        self._state_mtime: Optional[int] = None
         self._global_dirs: List[str] = []
         self._reload_lock = threading.RLock()
         self._fingerprint: Optional[Tuple] = None
@@ -408,6 +409,7 @@ class SkillsManager:
         back switched off. active_skill_names() reports only loaded ones.
         """
         try:
+            self._state_mtime = os.stat(self._STATE_FILE).st_mtime_ns
             with open(self._STATE_FILE, 'r', encoding='utf-8') as fh:
                 saved = json.load(fh).get('active', [])
             self._active_skills = {str(n) for n in saved if n}
@@ -421,13 +423,45 @@ class SkillsManager:
         except Exception as e:
             logger.debug(f"Skill state restore skipped: {e}")
 
+    def _sync_active_state(self) -> None:
+        """Take in toggles the CLI saved to the shared file since the last look.
+
+        The CLI writes the same skills_state.json, so Desktop's next toggle
+        must start from the file, not from what it read at startup. One stat
+        per call; the file is read only when it changed.
+        """
+        try:
+            mtime = os.stat(self._STATE_FILE).st_mtime_ns
+        except OSError:
+            return
+        if mtime == self._state_mtime:
+            return
+        try:
+            with open(self._STATE_FILE, 'r', encoding='utf-8') as fh:
+                saved = json.load(fh).get('active', [])
+        except Exception as e:
+            logger.debug(f"Skill state re-read skipped: {e}")
+            return
+        self._state_mtime = mtime
+        self._active_skills = {str(n) for n in saved if n}
+
     def _save_active_state(self) -> None:
         try:
             os.makedirs(os.path.dirname(self._STATE_FILE), exist_ok=True)
-            tmp = self._STATE_FILE + '.tmp'
+            # Keep fields this version does not know (shared-state contract).
+            try:
+                with open(self._STATE_FILE, 'r', encoding='utf-8') as fh:
+                    data = json.load(fh)
+                data = data if isinstance(data, dict) else {}
+            except Exception:
+                data = {}
+            data['version'] = 1
+            data['active'] = sorted(self._active_skills)
+            tmp = f"{self._STATE_FILE}.{os.getpid()}.tmp"
             with open(tmp, 'w', encoding='utf-8') as fh:
-                json.dump({'active': sorted(self._active_skills)}, fh)
+                json.dump(data, fh, indent=2)
             os.replace(tmp, self._STATE_FILE)
+            self._state_mtime = os.stat(self._STATE_FILE).st_mtime_ns
         except Exception as e:
             logger.debug(f"Skill state save skipped: {e}")
 
@@ -467,6 +501,7 @@ class SkillsManager:
 
     def activate_skill(self, name: str) -> bool:
         """Activate a skill for injection into the system prompt."""
+        self._sync_active_state()
         if name in self._skills:
             self._active_skills.add(name)
             self._save_active_state()
@@ -475,11 +510,13 @@ class SkillsManager:
 
     def deactivate_skill(self, name: str) -> None:
         """Deactivate a skill."""
+        self._sync_active_state()
         self._active_skills.discard(name)
         self._save_active_state()
 
     def toggle_skill(self, name: str) -> bool:
         """Toggle a skill on/off. Returns new state (True=active)."""
+        self._sync_active_state()
         if name in self.active_skill_names():
             self._active_skills.discard(name)
             self._save_active_state()
@@ -493,11 +530,13 @@ class SkillsManager:
 
     def active_skill_names(self) -> Set[str]:
         """Names of the active skills that are loaded right now."""
+        self._sync_active_state()
         skills = self._skills
         return {n for n in self._active_skills if n in skills}
 
     def active_skills(self) -> List[SkillDefinition]:
         """Return SkillDefinition objects for all active skills."""
+        self._sync_active_state()
         skills = self._skills
         return [skills[n] for n in sorted(self._active_skills) if n in skills]
 

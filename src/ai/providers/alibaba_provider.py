@@ -49,11 +49,21 @@ class AlibabaProvider(BaseProvider):
         _env = os.getenv("DASHSCOPE_BASE_URL", "").strip()
         if _env:
             return _env
-        if (self._api_key or "").strip().startswith("sk-sp-"):
-            log.info("[Alibaba] Token Plan key (sk-sp-) detected → %s",
-                     self.TOKEN_PLAN_BASE_URL)
-            return self.TOKEN_PLAN_BASE_URL
-        return self.DEFAULT_BASE_URL
+        # The server this key was found on (any region), else the likeliest
+        # one for its prefix until _ensure_endpoint() has checked.
+        from src.ai.providers import endpoints
+        return endpoints.likely("alibaba", self._api_key or "") or self.DEFAULT_BASE_URL
+
+    def _ensure_endpoint(self) -> None:
+        """Find the regional server for this key once, before its first request."""
+        if os.getenv("DASHSCOPE_BASE_URL", "").strip() or not self._api_key:
+            return
+        from src.ai.providers import endpoints
+        found = endpoints.detect("alibaba", self._api_key)
+        if found and found != self._base_url:
+            log.info("[Alibaba] using %s for this key", found)
+            self._base_url = found
+            self._session = None
 
     def __init__(self):
         try:
@@ -228,6 +238,7 @@ class AlibabaProvider(BaseProvider):
              tools: Optional[List[Dict[str, Any]]] = None,
              tool_choice: Optional[str] = None) -> ChatResponse:
         """Send a chat completion request with retry logic."""
+        self._ensure_endpoint()
         start_time = time.time()
         last_error: Optional[Exception] = None
 
@@ -399,6 +410,7 @@ class AlibabaProvider(BaseProvider):
         Uses requests.Session() with manual SSE parsing for maximum performance.
         Mirrors MiMo/DeepSeek streaming patterns.
         """
+        self._ensure_endpoint()
         _override_retries = int(kwargs.get("max_retries", self._max_retries))
         max_retries = max(1, min(_override_retries, 10))
 
@@ -747,6 +759,7 @@ class AlibabaProvider(BaseProvider):
         try:
             if not self._api_key:
                 return False
+            self._ensure_endpoint()
             try:
                 session = self._get_session()
                 url = f"{self._base_url}/models"
