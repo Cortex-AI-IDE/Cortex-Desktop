@@ -118,6 +118,7 @@ if _sys.platform == 'win32' and not _os.environ.get('CORTEX_ALLOW_MULTI'):
 
             _FOUND_HWND = [None]
             _CORTEX_PID = [None]
+            _BEST_SCORE = [-1]
 
             # Get PID of the already-running Cortex process via toolhelp32
             try:
@@ -156,27 +157,43 @@ if _sys.platform == 'win32' and not _os.environ.get('CORTEX_ALLOW_MULTI'):
             from ctypes import CFUNCTYPE, c_int, c_void_p
             WNDENUMPROC = CFUNCTYPE(c_int, c_void_p, c_void_p)
 
+            from src.core.window_focus import score_window as _score_window
+
             def _enum_callback(hwnd, _lparam):
-                if _IsWindowVisible(hwnd):
-                    pid = ctypes.c_ulong()
-                    _GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                    if _CORTEX_PID[0] and pid.value == _CORTEX_PID[0]:
-                        buf = ctypes.create_unicode_buffer(256)
-                        _GetWindowTextW(hwnd, buf, 256)
-                        title = buf.value
-                        if title:
-                            _FOUND_HWND[0] = hwnd
-                            return 0  # stop enumeration
-                return 1
+                # Rank, do not filter: the old rules skipped hidden windows (the
+                # close path hides before shutdown) and windows with no title
+                # (one live instance owned exactly that), so both exited silently.
+                pid = ctypes.c_ulong()
+                _GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if not (_CORTEX_PID[0] and pid.value == _CORTEX_PID[0]):
+                    return 1
+                buf = ctypes.create_unicode_buffer(256)
+                _GetWindowTextW(hwnd, buf, 256)
+                score = _score_window(bool(_IsWindowVisible(hwnd)), bool(buf.value))
+                if score > _BEST_SCORE[0]:
+                    _BEST_SCORE[0] = score
+                    _FOUND_HWND[0] = hwnd
+                return 0 if score == 3 else 1  # visible + titled: done
 
             cb = WNDENUMPROC(_enum_callback)
             _EnumWindows(cb, 0)
 
             if _FOUND_HWND[0]:
-                # Restore if minimized, then bring to front
-                SW_RESTORE = 9
+                # Restore if minimized or hidden, then bring to front. SW_SHOW
+                # first: SW_RESTORE alone leaves a hidden window hidden.
+                SW_SHOW, SW_RESTORE = 5, 9
+                if not _IsWindowVisible(_FOUND_HWND[0]):
+                    _ShowWindow(_FOUND_HWND[0], SW_SHOW)
                 _ShowWindow(_FOUND_HWND[0], SW_RESTORE)
                 _SetForegroundWindow(_FOUND_HWND[0])
+            # Ask the running instance to restore itself as well: Windows refuses
+            # SetForegroundWindow from a process that does not own the foreground,
+            # and the in-process restore is not subject to that rule.
+            try:
+                from src.core.instance_ipc import send_activate as _send_activate
+                _send_activate(wait=1.0)
+            except Exception as exc:
+                _bootstrap_warn("instance_ipc.send_activate", exc)
             _sys.exit(0)
     except Exception as exc:
         # The guard itself failed, so nothing stops a second instance from
@@ -1363,6 +1380,7 @@ def main():
     class _OpenRelay(QObject):
         # Emitted on the listener thread, delivered on the GUI thread.
         paths_received = pyqtSignal(list)
+        activate_requested = pyqtSignal()
 
     def _on_forwarded_paths(paths):
         _open_launch_paths(paths)
@@ -1373,10 +1391,15 @@ def main():
 
     _open_relay = _OpenRelay()
     _open_relay.paths_received.connect(_on_forwarded_paths)
+    # A second launch that only wants the window back (no files) lands here.
+    _open_relay.activate_requested.connect(window.restore_from_background)
     window._open_relay = _open_relay  # keep it alive with the window
     try:
         from src.core.instance_ipc import start_listener
-        start_listener(_open_relay.paths_received.emit)
+        start_listener(
+            _open_relay.paths_received.emit,
+            _open_relay.activate_requested.emit,
+        )
     except Exception as e:
         log.warning(f"[OpenWith] could not start the listener: {e}")
 

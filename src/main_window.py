@@ -19,7 +19,7 @@ from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QSplitter,
     QTabWidget, QLabel, QPushButton, QFileDialog,
     QMenu, QMessageBox, QInputDialog, QTabBar,
-    QFrame, QSizePolicy, QApplication, QDialog
+    QFrame, QSizePolicy, QApplication, QDialog, QSystemTrayIcon
 )
 from PyQt6.QtCore import Qt, pyqtSignal, pyqtSlot, QTimer, QSignalBlocker, QProcess
 from PyQt6.QtGui import QAction, QKeySequence, QIcon, QFont, QCloseEvent, QTextDocument
@@ -85,6 +85,11 @@ from src.utils.silent import warn_once as _warn_once
 from src.utils.notifications import show_task_complete_notification, show_toast_notification, notify_input_needed, notify_permission_required
 
 log = get_logger("main_window")
+
+# How long shutdown may run before the process exits hard. The steps take 2-8s;
+# past this the window is already hidden, so lingering means an invisible
+# process the user can only kill from Task Manager.
+SHUTDOWN_WATCHDOG_S = 10.0
 
 
 class _BootProgress(QWidget):
@@ -936,6 +941,66 @@ class CortexMainWindow(QMainWindow):
         # construction on the first event-loop tick.
         log.info("[STARTUP] Deferring window show to event loop...")
         QTimer.singleShot(0, self._deferred_show)
+        QTimer.singleShot(0, self._setup_tray_icon)
+
+    def _setup_tray_icon(self):
+        """Keep a notification-area icon while Cortex runs.
+
+        Close still quits (owner's choice), but a minimised window and the 2-8s
+        shutdown window both need a way back, and a second launch that cannot
+        raise the window needs something to click.
+        """
+        if getattr(self, "_tray_icon", None) is not None:
+            return
+        try:
+            if not QSystemTrayIcon.isSystemTrayAvailable():
+                log.info("[TRAY] No system tray on this desktop, skipping the icon")
+                self._tray_icon = None
+                return
+            _icon_path = Path(__file__).resolve().parent / "assets" / "logo" / "taskbar.ico"
+            _icon = QIcon(str(_icon_path)) if _icon_path.exists() else self.windowIcon()
+            tray = QSystemTrayIcon(_icon, self)
+            tray.setToolTip("Cortex")
+            menu = QMenu(self)
+            _open = menu.addAction("Open Cortex")
+            _open.triggered.connect(self.restore_from_background)
+            menu.addSeparator()
+            _quit = menu.addAction("Quit Cortex")
+            _quit.triggered.connect(self.close)
+            tray.setContextMenu(menu)
+            tray.activated.connect(self._on_tray_activated)
+            tray.show()
+            self._tray_icon = tray
+            log.info("[TRAY] Tray icon shown")
+        except Exception as exc:
+            # A missing tray must never stop the app from starting.
+            log.warning(f"[TRAY] Tray icon unavailable: {exc}")
+            self._tray_icon = None
+
+    def _on_tray_activated(self, reason):
+        """Left click or double click on the tray icon brings the window back."""
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger,
+                      QSystemTrayIcon.ActivationReason.DoubleClick):
+            self.restore_from_background()
+
+    def restore_from_background(self):
+        """Show and raise the window from any hidden or minimised state.
+
+        Also the target of a second launch's "activate" message: restoring from
+        inside the process works where Windows refuses SetForegroundWindow from
+        another process.
+        """
+        try:
+            if self.isMinimized():
+                self.showNormal()
+            else:
+                self.show()
+            self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMinimized)
+            self.raise_()
+            self.activateWindow()
+            log.info("[TRAY] Window restored from the background")
+        except Exception as exc:
+            log.warning(f"[TRAY] Restore failed: {exc}")
 
     def _deferred_show(self):
         """Show the window in ONE step, no normal->maximized resize jump.
@@ -10956,6 +11021,21 @@ class CortexMainWindow(QMainWindow):
         self.hide()
         QApplication.processEvents()
 
+        # A shutdown step that blocks leaves the process alive with no window and
+        # no icon - the "not fully closed, had to end the task" report. The steps
+        # below take 2-8s; past ten, exit hard rather than linger invisible.
+        _shutdown_done = threading.Event()
+
+        def _watchdog():
+            if not _shutdown_done.wait(SHUTDOWN_WATCHDOG_S):
+                log.warning(
+                    f"[SHUTDOWN] Exceeded {SHUTDOWN_WATCHDOG_S:.0f}s, forcing exit "
+                    f"so the process cannot linger without a window"
+                )
+                os._exit(0)
+
+        threading.Thread(target=_watchdog, daemon=True, name="shutdown-watchdog").start()
+
         # 0. Save agent session state for resume after restart
         self._emergency_shutdown_save()
 
@@ -11071,7 +11151,17 @@ class CortexMainWindow(QMainWindow):
         except Exception as e:
             log.warning(f"[SHUTDOWN] spinner overlay not hidden, it may stay on screen: {e}")
 
+        # The tray icon must go before the event loop stops, or Windows leaves a
+        # ghost icon in the notification area until the mouse hovers over it.
+        try:
+            if getattr(self, "_tray_icon", None) is not None:
+                self._tray_icon.hide()
+                self._tray_icon = None
+        except Exception as _tray_exc:
+            log.debug(f"[TRAY] icon cleanup skipped: {_tray_exc}")
+
         event.accept()
+        _shutdown_done.set()
 
     def dragEnterEvent(self, event):
         """Accept drag of folders or files from Explorer onto the window."""

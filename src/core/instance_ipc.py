@@ -58,11 +58,8 @@ def _write_key(key: bytes) -> None:
         fh.write(key)
 
 
-def send_paths(paths: Iterable[str], wait: float = 0.0) -> bool:
-    """Send paths to the running instance. While it is still starting (its
-    listener comes up once the main window exists) retry for up to `wait`
-    seconds. Returns False when nothing accepted them."""
-    payload = json.dumps({"paths": [os.path.abspath(p) for p in paths]}).encode("utf-8")
+def _send_payload(payload: bytes, wait: float = 0.0) -> bool:
+    """Hand one message to the running instance, retrying while it starts up."""
     deadline = time.monotonic() + wait
     while True:
         key = _read_key()
@@ -83,9 +80,32 @@ def send_paths(paths: Iterable[str], wait: float = 0.0) -> bool:
         time.sleep(0.25)
 
 
-def start_listener(on_paths: Callable[[List[str]], None]) -> bool:
+def send_paths(paths: Iterable[str], wait: float = 0.0) -> bool:
+    """Send paths to the running instance. While it is still starting (its
+    listener comes up once the main window exists) retry for up to `wait`
+    seconds. Returns False when nothing accepted them."""
+    payload = json.dumps({"paths": [os.path.abspath(p) for p in paths]}).encode("utf-8")
+    return _send_payload(payload, wait)
+
+
+def send_activate(wait: float = 0.0) -> bool:
+    """Ask the running instance to show its window.
+
+    A second launch uses this when it cannot find a window handle to raise: the
+    close path hides the window before its shutdown, so a click during those
+    seconds found nothing and exited silently. Restoring from inside the running
+    process also works where Windows refuses SetForegroundWindow from outside.
+    """
+    return _send_payload(json.dumps({"activate": True}).encode("utf-8"), wait)
+
+
+def start_listener(
+    on_paths: Callable[[List[str]], None],
+    on_activate: Callable[[], None] | None = None,
+) -> bool:
     """Accept paths from later launches on a daemon thread. on_paths runs on
-    that thread, so hand the work to the GUI thread (a queued Qt signal)."""
+    that thread, so hand the work to the GUI thread (a queued Qt signal).
+    on_activate fires when a later launch only wants the window shown."""
     from src.utils.logger import get_logger
     log = get_logger("instance_ipc")
     address = _address()
@@ -112,6 +132,9 @@ def start_listener(on_paths: Callable[[List[str]], None]) -> bool:
                 log.info(f"[OpenWith] received {len(paths)} path(s) from a new launch")
                 if paths:
                     on_paths(paths)
+                elif msg.get("activate") and on_activate is not None:
+                    log.info("[OpenWith] new launch asked to show the window")
+                    on_activate()
             except Exception as e:
                 log.warning(f"[OpenWith] bad message from a new launch: {e}")
             finally:
