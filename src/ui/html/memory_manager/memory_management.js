@@ -2872,7 +2872,7 @@ Use f-strings instead of .format().</code></pre>
 
     const _MCP_STATUS_COLORS = {
       connected: '#3fb950', connecting: '#d29922',
-      error: '#f85149', disabled: '#6b7280', stopped: '#6b7280',
+      error: '#f85149', disabled: '#6b7280', stopped: '#6b7280', idle: '#6b7280',
       needs_approval: '#d29922',
     };
 
@@ -2904,7 +2904,9 @@ Use f-strings instead of .format().</code></pre>
           : (srv.status === 'error' ? _esc(srv.error)
              : (srv.needs_approval
                 ? 'Declared in this project, approve it before it runs'
-                : srv.status));
+                : (srv.status === 'idle'
+                   ? 'Not running. Starts when a chat needs it (↻ to connect now)'
+                   : srv.status)));
         const actionBtn = srv.needs_approval
           ? `<button class="setting-btn mcp-approve" data-name="${_esc(srv.name)}" title="Run this server's command on your machine">Approve</button>`
           : `<button class="setting-btn mcp-toggle" data-name="${_esc(srv.name)}" data-enabled="${srv.enabled ? '1' : '0'}">${srv.enabled ? 'Disable' : 'Enable'}</button>`;

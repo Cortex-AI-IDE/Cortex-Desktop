@@ -1512,7 +1512,8 @@ scope: project
     def reconnectMcpServer(self, name: str) -> bool:
         try:
             from src.services.mcp_manager import get_mcp_manager
-            get_mcp_manager().reconnect(name)
+            # The user asked for a connection now, so launch even an idle server.
+            get_mcp_manager().reconnect(name, launch=True)
             return True
         except Exception as e:
             log.warning(f"[MemoryManager] reconnectMcpServer error: {e}")
@@ -2202,11 +2203,8 @@ class MemoryManagerDialog(QDialog):
             else:
                 log.warning(f"[MemoryManager] Cannot refresh UI: _view={self._view}, _page_loaded={self._page_loaded}")
 
-            # MCP is free since 2026-10-20, so the restart below only refreshes the panel.
-            # History: MCP was subscription-gated with servers parked status=subscription,
-            # so sign-in had to relaunch them; login originally refreshed only profile/usage,
-            # leaving the lock card until manual Refresh. start() does network + spawns, so
-            # run it off the GUI thread; stagger JS refreshes to show connecting->connected.
+            # MCP is free since 2026-10-20, so this only re-reads the config; servers
+            # stay idle until a chat needs them. Off the GUI thread: start() reads files.
             def _restart_mcp():
                 try:
                     from src.services.mcp_manager import get_mcp_manager

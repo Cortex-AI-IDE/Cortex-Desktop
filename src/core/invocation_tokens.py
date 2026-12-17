@@ -47,12 +47,14 @@ def find_tokens(text: str) -> Tuple[List[str], List[Tuple[str, Optional[str]]]]:
 
 def agent_directive(text: str,
                     resolve_skill: Callable[[str], Optional[str]],
-                    mcp_tool_names: Iterable[str]) -> str:
+                    mcp_tool_names: Iterable[str],
+                    idle_servers: Iterable[str] = ()) -> str:
     """The instruction to put in front of the message for the model, or "".
 
     resolve_skill(token) returns the skill's real name or None when no such
     skill is installed; mcp_tool_names are the connected mcp__server__tool
-    functions. Tokens naming nothing are left alone (telling the model to use a
+    functions; idle_servers are configured ones the bridge starts for this
+    message, so their tokens count too. Tokens naming nothing are left alone (telling the model to use a
     missing skill only sends it hunting). The MCP wording is the exact phrase
     agent_bridge._mcp_mentioned_tools reads to load those tools up front.
     """
@@ -66,13 +68,14 @@ def agent_directive(text: str,
         lines.append(f'Use the {n} skill: call Skill(name="{n}") first and follow it.')
 
     available: Set[str] = set(mcp_tool_names or [])
+    idle: Set[str] = set(idle_servers or [])
     tools, servers = [], []
     for server, tool in mcp:
         if tool:
             q = f"mcp__{server}__{tool}"
-            if q in available:
+            if q in available or server in idle:
                 tools.append(q)
-        elif any(n.startswith(f"mcp__{server}__") for n in available):
+        elif server in idle or any(n.startswith(f"mcp__{server}__") for n in available):
             servers.append(server)
     for q in tools:
         lines.append(f"Use the `{q}` MCP tool for this request. Call it directly; "

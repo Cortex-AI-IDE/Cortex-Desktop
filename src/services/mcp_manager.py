@@ -675,7 +675,8 @@ class _ServerState:
 
     def __init__(self, config: McpServerConfig):
         self.config = config
-        self.status: str = "connecting"   # connecting | connected | error | disabled | stopped
+        # idle = allowed to run but not launched; a chat that needs it starts it.
+        self.status: str = "connecting"   # idle | connecting | connected | error | disabled | stopped
         self.error: str = ""
         self.session = None               # mcp.ClientSession when connected
         self.tools: List[Any] = []        # mcp Tool objects
@@ -876,8 +877,12 @@ class MCPManager:
             log.info(f"[MCP] project server '{name}' approved by the user")
         self.reconnect(name)
 
-    def start(self) -> None:
-        """(Re)start all enabled servers from config. Non-blocking.
+    def start(self, lazy: bool = True) -> None:
+        """(Re)read every server from config. Non-blocking.
+
+        With *lazy* (the default) nothing is launched: each allowed server is
+        left "idle" until a chat needs it (ensure_started). Launching all of
+        them at project open started four servers nobody had asked for.
 
         Trust gate: a server declared inside the project folder is untrusted
         input, so it is listed but not launched until the user approves its
@@ -898,7 +903,41 @@ class MCPManager:
             # "connecting" is the initial value, so it only survives when no
             # gate above applied, which is exactly when the server may launch.
             if state.status == "connecting":
+                if lazy:
+                    state.status = "idle"
+                else:
+                    self._launch(state)
+
+    def idle_server_names(self) -> List[str]:
+        """Servers that may run but have not been started yet."""
+        return sorted(n for n, s in list(self._states.items())
+                      if s.status in ("idle", "stopped"))
+
+    def ensure_started(self, names: List[str],
+                       timeout: float = CONNECT_TIMEOUT) -> Dict[str, str]:
+        """Launch the idle servers among *names* and wait for each to settle.
+
+        Blocks up to *timeout*; call it off the GUI thread. Returns each known
+        server's status afterwards ("connected", "error", ...).
+        """
+        self.sync()
+        waiting: List[_ServerState] = []
+        for name in names:
+            state = self._states.get(name)
+            if state is None:
+                continue
+            if state.status in ("idle", "stopped"):
+                state.status = "connecting"
+                state.error = ""
+                log.info(f"[MCP] starting '{name}' on demand")
                 self._launch(state)
+            if state.status == "connecting":
+                waiting.append(state)
+        deadline = time.monotonic() + timeout
+        while waiting and time.monotonic() < deadline:
+            time.sleep(0.1)
+            waiting = [s for s in waiting if s.status == "connecting"]
+        return {n: self._states[n].status for n in names if n in self._states}
 
     def _launch(self, state: _ServerState) -> None:
         loop = self._ensure_loop()
@@ -1074,11 +1113,18 @@ class MCPManager:
         finally:
             self._sync_lock.release()
 
-    def reconnect(self, name: str) -> None:
+    def reconnect(self, name: str, launch: Optional[bool] = None) -> None:
+        """Restart *name* from its current config.
+
+        *launch* None relaunches it only if it was running; otherwise it stays
+        idle until a chat needs it. Settings' reconnect button passes True.
+        """
         cfg = self.load_configs().get(name)
         if not cfg:
             return
         old = self._states.get(name)
+        if launch is None:
+            launch = old is not None and old.status in ("connecting", "connected", "error")
         if old and self._loop and old.stop_event is not None:
             self._loop.call_soon_threadsafe(old.stop_event.set)
         state = _ServerState(cfg)
@@ -1092,7 +1138,10 @@ class MCPManager:
             self._states[name] = state
             return
         self._states[name] = state
-        self._launch(state)
+        if launch:
+            self._launch(state)
+        else:
+            state.status = "idle"
 
 # agent facing API
 
@@ -1212,6 +1261,9 @@ class MCPManager:
         except ValueError:
             return False, f"Malformed MCP tool name: {qualified_name}", []
         state = self._states.get(server)
+        if state is not None and state.status in ("idle", "stopped"):
+            self.ensure_started([server])
+            state = self._states.get(server)
         if state is None or state.status != "connected" or state.session is None:
             return False, (f"MCP server '{server}' is not connected "
                            f"(status: {state.status if state else 'unknown'}"

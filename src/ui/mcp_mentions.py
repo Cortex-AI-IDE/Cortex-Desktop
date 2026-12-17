@@ -66,14 +66,15 @@ def list_mcp_tools(include_servers: bool = True) -> List[Dict]:
     fifty, and the individual tools follow for anyone who wants to name one
     exactly. Typing filters across both.
 
-    Returns [] when nothing is connected (no subscription, no servers, all
+    Returns [] when no server is connected or idle (none configured, all
     failed) - the caller then shows no menu at all rather than an empty box.
     """
     try:
         from src.services.mcp_manager import get_mcp_manager
+        mgr = get_mcp_manager()
         tools: List[Dict] = []
         by_server: Dict[str, List[str]] = {}
-        for d in get_mcp_manager().get_tool_definitions():
+        for d in mgr.get_tool_definitions():
             fn = d.get("function", {})
             name = fn.get("name", "")
             if not name:
@@ -102,6 +103,15 @@ def list_mcp_tools(include_servers: bool = True) -> List[Dict]:
                 "description": f"{len(names)} tools - {preview}",
                 "kind": "server",
             })
+        # Idle servers have no tool list yet; picking one starts it at send.
+        for srv in mgr.idle_server_names():
+            if srv not in by_server:
+                servers.append({
+                    "name": f"mcp__{srv}",
+                    "label": srv,
+                    "description": "Not running yet - starts when you send the message",
+                    "kind": "server",
+                })
         servers.sort(key=lambda r: r["label"])
         return servers + tools
     except Exception:

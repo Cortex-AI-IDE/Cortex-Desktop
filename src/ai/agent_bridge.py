@@ -3214,20 +3214,30 @@ def _mcp_search(mcp_defs: List[Dict[str, Any]], query: str,
     return [d for _, _, d in scored[:limit]]
 
 
+def _mcp_query_servers(query: str, servers: List[str]) -> List[str]:
+    """Servers an MCPToolSearch query names: "select:mcp__<server>__..." or the name."""
+    q = (query or "").lower()
+    named = set(re.findall(r"mcp__([a-z0-9_-]+)__", q))
+    return [s for s in servers if s.lower() in named or s.lower() in q]
+
+
 def _mcp_active_definitions(
     tool_defs: List[Dict[str, Any]],
     loaded: Set[str],
     context_window: Optional[int],
+    idle: bool = False,
 ) -> Tuple[List[Dict[str, Any]], Set[str], bool]:
     """MCP definitions to send this turn.
 
     Returns (definitions_to_add, names_offered, deferred). In deferred mode
     the list is MCPToolSearch plus whatever the model has already loaded.
+    *idle* means some servers are not started yet: MCPToolSearch is then
+    always offered, since it is what starts them.
     """
     mcp_defs = [d for d in tool_defs if _tool_def_name(d).startswith("mcp__")]
-    if not mcp_defs:
+    if not mcp_defs and not idle:
         return [], set(), False
-    if not _mcp_should_defer(mcp_defs, context_window):
+    if not idle and not _mcp_should_defer(mcp_defs, context_window):
         return mcp_defs, {_tool_def_name(d) for d in mcp_defs}, False
     chosen = [d for d in mcp_defs if _tool_def_name(d) in loaded]
     return [_MCP_SEARCH_SCHEMA] + chosen, {_tool_def_name(d) for d in chosen}, True
@@ -3279,6 +3289,27 @@ def _mcp_mentioned_tools(message: str, available: Set[str]) -> Set[str]:
     return hits
 
 
+def _mcp_token_servers(message: str) -> List[str]:
+    """Servers named by mcp:<server> tokens from the "@" menu."""
+    if not message or "mcp:" not in message:
+        return []
+    from src.core.invocation_tokens import find_tokens
+    out: List[str] = []
+    for server, _tool in find_tokens(message)[1]:
+        if server not in out:
+            out.append(server)
+    return out
+
+
+def _mcp_has_idle() -> bool:
+    """Some configured server has not been started yet."""
+    try:
+        from src.services.mcp_manager import get_mcp_manager
+        return bool(get_mcp_manager().idle_server_names())
+    except Exception:
+        return False
+
+
 def _mcp_pending_block(pending: Optional[List[Dict[str, Any]]]) -> str:
     """Servers that are configured but cannot be called, with the reason.
 
@@ -3306,15 +3337,28 @@ def _mcp_pending_block(pending: Optional[List[Dict[str, Any]]]) -> str:
             + "\n".join(lines) + "\n")
 
 
+def _mcp_idle_block(idle: Optional[List[str]]) -> str:
+    """Servers that start on first use, and how to start one."""
+    if not idle:
+        return ""
+    names = ", ".join(f"`{n}`" for n in idle)
+    return (f"Not started yet, they start when you need one: {names}.\n"
+            f"- To use one, call `{MCP_SEARCH_TOOL}` with the server name and what "
+            f"you need, e.g. `{idle[0]} <what you need>`. That starts the server "
+            "and returns its matching tools with their parameters.\n"
+            "- Start a server only when the user's request needs it.\n")
+
+
 def _mcp_prompt_section(mcp_names: List[str], deferred: bool,
                         pending: Optional[List[Dict[str, Any]]] = None,
-                        guides: Optional[List[Dict[str, Any]]] = None) -> str:
+                        guides: Optional[List[Dict[str, Any]]] = None,
+                        idle: Optional[List[str]] = None) -> str:
     """System-prompt section naming every connected MCP tool.
 
     Every name is listed. Truncating at 12 per server ("... +18 more") hid
     tools such as browser_take_screenshot from the model entirely.
     """
-    waiting = _mcp_pending_block(pending)
+    waiting = _mcp_pending_block(pending) + _mcp_idle_block(idle)
     if not mcp_names:
         return ("\n\n## MCP TOOLS (user-connected)\n" + waiting) if waiting else ""
     by_server: Dict[str, List[str]] = {}
@@ -4900,13 +4944,16 @@ Required behavior:
             _pending = [st for st in _mgr.get_status()
                         if st.get("enabled") and st.get("status") in
                         ("needs_approval", "error", "connecting")]
-            if _mcp_defs or _pending:
+            _idle = _mgr.idle_server_names()
+            if _mcp_defs or _pending or _idle:
                 _ctx = getattr(getattr(self, "_model_limits", None), "context_window", None)
                 prompt += _mcp_prompt_section(
                     [_tool_def_name(d) for d in _mcp_defs],
-                    deferred=_mcp_should_defer(_mcp_defs, _ctx) if _mcp_defs else False,
+                    deferred=bool(_idle) or (_mcp_should_defer(_mcp_defs, _ctx)
+                                             if _mcp_defs else False),
                     pending=_pending,
                     guides=_mgr.get_server_guides() if _mcp_defs else None,
+                    idle=_idle,
                 )
         except Exception:
             _swallow()  # MCP is optional, prompt works without it
@@ -5752,6 +5799,13 @@ Required behavior:
 
         merged = {**context, **self._enhancement_data}  # Live enhancement_data wins for model/provider mid-switch
 
+        # Servers picked with "@" start now, so their tools are in this request.
+        _named_servers = _mcp_token_servers(message)
+        if _named_servers:
+            from src.services.mcp_manager import get_mcp_manager as _get_mgr
+            await asyncio.get_running_loop().run_in_executor(
+                None, _get_mgr().ensure_started, _named_servers)
+
         try:
             from src.ai.providers import get_provider_registry, ProviderType, ChatMessage as PCM
             from src.ai.model_selection import DEFAULT_MODEL_ID, is_auto, resolve_model_id
@@ -6342,13 +6396,18 @@ Required behavior:
                 # MCP tools: every definition when small, otherwise MCPToolSearch + loaded ones.
                 # They used to be dropped here unconditionally, so the model saw no parameters and
                 # guessed - see _mcp_active_definitions.
+                if getattr(self, "_mcp_defs_stale", False):
+                    # MCPToolSearch started a server this turn: its tools exist now.
+                    self._mcp_defs_stale = False
+                    tool_defs = self._mode_filtered_tools(_get_tool_definitions())
                 _mcp_loaded = self._mcp_loaded_tools_set()
                 _mcp_loaded |= _mcp_mentioned_tools(
                     message, {_tool_def_name(d) for d in tool_defs
                               if _tool_def_name(d).startswith("mcp__")})
                 _mcp_add, _mcp_offered, _mcp_deferred = _mcp_active_definitions(
                     tool_defs, _mcp_loaded,
-                    getattr(getattr(self, "_model_limits", None), "context_window", None))
+                    getattr(getattr(self, "_model_limits", None), "context_window", None),
+                    idle=_mcp_has_idle())
                 active_tool_defs += _mcp_add
                 self._mcp_offered = _mcp_offered
                 self._mcp_deferred = _mcp_deferred
@@ -10006,22 +10065,47 @@ Required behavior:
         return snap_chunk_end(lines, target_end, file_ext, window)
 
     def _dispatch_mcp_search(self, tool_id: str, args: Dict[str, Any]) -> ToolResult:
-        """MCPToolSearch: load MCP tool definitions into this conversation."""
+        """MCPToolSearch: start the servers a query names, load tool definitions.
+
+        Blocking: the dispatcher runs it on the agent thread, never the GUI.
+        """
+        query = str(args.get("query") or "")
+        failed: Dict[str, str] = {}
         try:
+            from src.services.mcp_manager import get_mcp_manager
+            _mgr = get_mcp_manager()
+            idle = _mgr.idle_server_names()
+            targets = _mcp_query_servers(query, idle)
+            if targets:
+                statuses = _mgr.ensure_started(targets)
+                self._mcp_defs_stale = True
+                for name, status in statuses.items():
+                    if status != "connected":
+                        st = _mgr._states.get(name)
+                        failed[name] = f"{status}: {getattr(st, 'error', '') or 'no detail'}"
             mcp_defs = [d for d in self._mode_filtered_tools(_get_tool_definitions())
                         if _tool_def_name(d).startswith("mcp__")]
         except Exception as e:
             return ToolResult(tool_id=tool_id, result=None, success=False,
                               error=f"MCP tools unavailable: {e}")
+        not_started = [n for n in idle if n not in targets]
+        why = "".join(f" '{n}' did not start ({e})." for n, e in failed.items())
         if not mcp_defs:
+            hint = (f" Not started yet: {', '.join(not_started)}. Put the server name in "
+                    f"the query to start it, e.g. '{not_started[0]} <what you need>'."
+                    if not_started else "")
             return ToolResult(tool_id=tool_id, result=None, success=False,
-                              error="No MCP server is connected.")
-        query = str(args.get("query") or "")
+                              error=("No MCP server is connected." + why + hint).strip())
+        if targets:
+            # The server name matches every tool it has, so rank within it.
+            in_target = [d for d in mcp_defs if _tool_def_name(d).split("__", 2)[1] in targets]
+            mcp_defs = in_target or mcp_defs
         found = _mcp_search(mcp_defs, query, args.get("max_results") or 5)
         if not found:
             names = ", ".join(_tool_def_name(d) for d in mcp_defs)
+            more = f" Not started yet: {', '.join(not_started)}." if not_started else ""
             return ToolResult(tool_id=tool_id, result=None, success=False, error=(
-                f"No MCP tool matched {query!r}. Connected tools: {names}"))
+                f"No MCP tool matched {query!r}.{why} Connected tools: {names}.{more}"))
         loaded = self._mcp_loaded_tools_set()
         parts = []
         for d in found:
@@ -13842,10 +13926,12 @@ Required behavior:
 
             try:
                 from src.services.mcp_manager import get_mcp_manager
-                _mcp_names = [_tool_def_name(d) for d in get_mcp_manager().get_tool_definitions()]
+                _mgr = get_mcp_manager()
+                _mcp_names = [_tool_def_name(d) for d in _mgr.get_tool_definitions()]
+                _idle = _mgr.idle_server_names()
             except Exception:
-                _mcp_names = []
-            directive = agent_directive(message, _resolve, _mcp_names)
+                _mcp_names, _idle = [], []
+            directive = agent_directive(message, _resolve, _mcp_names, _idle)
         except Exception as e:
             log.warning(f"[SKILL] reading skills:/mcp: tokens failed: {e}")
             return message
@@ -14751,9 +14837,8 @@ Required behavior:
             threading.Thread(target=_warm_skills, daemon=True,
                              name="skills-warm").start()
 
-        # MCP servers (re)start with this project's config overlay: start() schedules async
-        # connects but config reads happen inline, so keep it off the GUI/agent path via a
-        # daemon thread.
+        # Read this project's MCP config. Servers stay idle until a chat needs one
+        # (MCPToolSearch or an "@" pick); config reads are inline, so off the GUI thread.
         def _mcp_start():
             try:
                 from src.services.mcp_manager import get_mcp_manager
