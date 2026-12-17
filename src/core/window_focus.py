@@ -10,11 +10,26 @@ Two real failures shaped it:
 
 So: rank, do not filter. Visible beats hidden, a title beats no title, and any
 window of the right process is better than none.
+
+One filter does apply: only Qt's real top-level windows count. The process
+also owns hidden helper windows with titles ("GDI+ Window (Cortex.exe)",
+"QTrayIconMessageWindow") that enumerate before the main window. With the
+main window hidden in the tray they tied with it, the first one won, and
+showing it put "GDI+ Window" in the taskbar.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Iterable, Optional, Tuple
+
+# Qt names the class of a normal top-level window "Qt<version>QWindowIcon".
+_APP_WINDOW_CLASS = re.compile(r"^Qt\d*QWindowIcon$")
+
+
+def is_app_window(class_name: str) -> bool:
+    """True for a Cortex window a second launch may raise, False for helpers."""
+    return bool(_APP_WINDOW_CLASS.match(class_name or ""))
 
 
 def score_window(visible: bool, has_title: bool) -> int:

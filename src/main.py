@@ -157,6 +157,7 @@ if _sys.platform == 'win32' and not _os.environ.get('CORTEX_ALLOW_MULTI'):
             from ctypes import CFUNCTYPE, c_int, c_void_p
             WNDENUMPROC = CFUNCTYPE(c_int, c_void_p, c_void_p)
 
+            from src.core.window_focus import is_app_window as _is_app_window
             from src.core.window_focus import score_window as _score_window
 
             def _enum_callback(hwnd, _lparam):
@@ -166,6 +167,11 @@ if _sys.platform == 'win32' and not _os.environ.get('CORTEX_ALLOW_MULTI'):
                 pid = ctypes.c_ulong()
                 _GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
                 if not (_CORTEX_PID[0] and pid.value == _CORTEX_PID[0]):
+                    return 1
+                # Helper windows such as "GDI+ Window" must never be shown.
+                cls = ctypes.create_unicode_buffer(256)
+                ctypes.windll.user32.GetClassNameW(hwnd, cls, 256)
+                if not _is_app_window(cls.value):
                     return 1
                 buf = ctypes.create_unicode_buffer(256)
                 _GetWindowTextW(hwnd, buf, 256)
