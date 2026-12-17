@@ -308,25 +308,6 @@ class MemoryManagerBridge(QObject):
             log.warning(f"[MemoryManager] searchSkills({query!r}) failed: {e}")
             return "[]"
 
-    @pyqtSlot(str, result=str)
-    def toggleSkill(self, name: str):
-        """Flip one skill on or off and report the state it ended up in.
-
-        Returns the state read back from the skills manager rather than
-        whatever the UI assumed, so a toggle that fails leaves the switch
-        showing the truth instead of drifting out of sync.
-        """
-        import json
-        try:
-            from src.ai.agent_bridge import toggle_skill
-            state = toggle_skill(name)
-            if state is None:
-                return json.dumps({"name": name, "ok": False})
-            return json.dumps({"name": name, "ok": True, "active": bool(state)})
-        except Exception as e:
-            log.warning(f"[MemoryManager] toggleSkill({name!r}) failed: {e}")
-            return json.dumps({"name": name, "ok": False})
-
     @pyqtSlot(result=str)
     def getVersion(self):
         """Get the application version."""

@@ -73,10 +73,9 @@ def normalize_skill_tokens(text: str, known) -> str:
 def invocable_skill_names(skills: List[Dict]) -> Dict[str, str]:
     """{token: skill name} for every INSTALLED skill.
 
-    Typing "/code-reviewer" is an explicit request whether or not the skill is
-    toggled on: the agent loads any installed skill on demand. Only enabled
-    skills used to expand, so a skill installed with npx stayed as the literal
-    text "/code-reviewer" in the message.
+    Typing "/code-reviewer" is an explicit request for any installed skill.
+    Only enabled skills used to expand, so a skill installed with npx stayed as
+    the literal text "/code-reviewer" in the message.
     """
     out: Dict[str, str] = {}
     for s in skills or []:
@@ -121,8 +120,8 @@ def expand_skill_tokens(text: str, known_names) -> str:
 def filter_skills(skills: List[Dict], query: str, limit: int = 50) -> List[Dict]:
     """Rank skills for a slash query. Empty query -> alphabetical.
 
-    The cap only bounds pathological lists; it must NOT hide skills the user
-    enabled (it was 8, silently truncating the menu). Ranking is shared with
+    The cap only bounds pathological lists (it was 8, silently truncating the
+    menu). Ranking is shared with
     the Skills browser (src/ui/skill_search.py), which also makes separators
     equivalent, so "3d website" finds `3d-website-architect`.
     """
@@ -130,32 +129,17 @@ def filter_skills(skills: List[Dict], query: str, limit: int = 50) -> List[Dict]
     return search(skills, query, limit=limit)
 
 
-def enabled_skills(skills: List[Dict]) -> List[Dict]:
-    """The subset the "/" menu offers: only skills the user toggled ON.
-
-    The menu is a user-curated shortlist, not a catalog, listing all bundled
-    skills turned a shortcut into a wall of choices. Skills left OFF are still
-    fully available: the agent loads them on its own via the Skill tool when a
-    task matches.
-    """
-    return [s for s in skills if s.get("active")]
-
-
 def menu_skills(skills: List[Dict], query: str, limit: int = 50) -> List[Dict]:
     """Rows for the "/" menu.
 
-    A bare "/" shows the skills the user turned ON (the curated shortlist, see
-    enabled_skills). Typing searches EVERY installed skill, the same way "@"
-    opens on servers and typing reaches individual tools. Before, a skill
-    could not be reached from "/" at all until it was toggled on, so one just
-    installed with npx looked undetected.
+    Every installed skill, filtered by what was typed after "/". There is no
+    ON/OFF shortlist any more: a skill reaches the model only through this menu.
 
     Rows carry the token as both value and label, so the menu shows and
     inserts what can actually be typed.
     """
     q = (query or "").strip()
-    pool = enabled_skills(skills) if not q else list(skills or [])
-    rows = filter_skills(pool, q, limit=limit)
+    rows = filter_skills(list(skills or []), q, limit=limit)
     return [{**s, "name": s.get("token") or s["name"],
              "label": s.get("token") or s["name"]} for s in rows]
 

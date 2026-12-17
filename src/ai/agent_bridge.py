@@ -268,7 +268,9 @@ from src.ai.memory_index import (  # noqa: E402
 
 from src.ai.context_budget import (  # noqa: E402
     clear_old_tool_results,
+    compaction_tail_start,
     compaction_trigger_tokens,
+    estimate_messages_tokens,
     force_fit_messages,
     history_budget_tokens,
     select_restore_window,
@@ -295,6 +297,10 @@ def _hist_window_cap(context_window: int) -> int:
     return 120
 
 
+# Extra output tokens for summary calls to models that reason before answering.
+_SUMMARY_REASONING_ROOM = 6_000
+
+
 def _history_budget(owner: Any) -> int:
     """History tokens allowed for this bridge's current model window."""
     try:
@@ -305,6 +311,7 @@ def _history_budget(owner: Any) -> int:
         )
     except Exception:
         return 100_000  # silent-ok: a limits failure must not block a restore
+
 
 def load_all_cortex_context(project_root: str = None) -> str:
     return ""
@@ -2707,19 +2714,15 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
         "function": {
             "name": "Skill",
             "description": (
-                "Load an engineering skill, a proven working method, into this conversation. "
-                "The system prompt lists available skills with one-line descriptions; when the "
-                "current task matches a skill's purpose (debugging a reported bug, planning a "
-                "multi-step change, reviewing code, designing frontend, writing tests...), call "
-                "Skill with its name BEFORE diving in, then follow the returned instructions for "
-                "the rest of the task. Loading the right skill is how senior-level process is "
-                "applied; skipping it on a matching task produces guesswork. Call with no name "
-                "(or an unknown name) to get the list of available skills."
+                "Load a skill the user asked for by typing /name in their message. Call it "
+                "once for each skill the message names, BEFORE starting the task, then follow "
+                "the returned instructions for the rest of the task. Never call it for a skill "
+                "the user did not name."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "name": {"type": "string", "description": "Skill name exactly as listed, e.g. 'debugging-and-error-recovery'"},
+                    "name": {"type": "string", "description": "Skill name exactly as the user's message names it, e.g. 'frontend-design'"},
                 },
                 "required": [],
             },
@@ -3016,6 +3019,13 @@ TELEGRAM_TOOLS = frozenset({"SendPhoto"})
 def _core_tool_names(telegram_paired: bool = False) -> Set[str]:
     """Tool names sent to the model on every turn."""
     return set(CORE_TOOLS | TELEGRAM_TOOLS) if telegram_paired else set(CORE_TOOLS)
+
+
+def _names_a_skill(message: Optional[str]) -> bool:
+    """The message carries a skills:<name> token from the "/" menu."""
+    from src.core.invocation_tokens import find_tokens
+
+    return bool(find_tokens(message or "")[0])
 
 
 def _telegram_is_paired() -> bool:
@@ -4853,7 +4863,9 @@ Required behavior:
         except Exception:
             _swallow()  # Non-critical
 
-        # ── Inject rules + skills + project context ──
+        # ── Inject rules + project context ──
+        # Skills are not listed here: one reaches the model only when the user
+        # types /name (see the Skill tool).
         try:
             # Rule globs are matched against the files this turn touches, so a
             # rule scoped to src/ui/** only appears when src/ui is in play.
@@ -4863,17 +4875,6 @@ Required behavior:
             )
             if _extras:
                 prompt += "\n" + _extras + "\n"
-        except Exception:
-            _swallow()
-
-        # Skill router: names + one-liners only, bodies load on demand. The full pack costs
-        # ~25k chars/turn; this block stays ~1k. Skills toggled ON are already injected in
-        # full above and excluded here.
-        try:
-            prompt_router = get_skill_router_block(
-                getattr(self, "_last_user_message", "") or "")
-            if prompt_router:
-                prompt += "\n" + prompt_router + "\n"
         except Exception:
             _swallow()
 
@@ -5570,36 +5571,28 @@ Required behavior:
             keep_tail = 30  # 100K+ models
         else:
             keep_tail = 25  # Legacy, small models
-        if len(messages) <= keep_tail + 2:
-            # Returned unchanged, so the caller can tell this was a no-op by
-            # object identity. It used to be silent, which made a compaction
-            # that did nothing indistinguishable from one that never ran.
-            log.info(
-                f'[BRIDGE] Compact skipped: {len(messages)} message(s) fit inside '
-                f'keep_tail={keep_tail}, nothing to drop'
-            )
-            return messages  # nothing meaningful to drop
-
+        if len(messages) < 3:
+            return messages
         system_msg: Any = messages[0]
         rest: List[Any] = messages[1:]          # everything after the system prompt
 
-        if len(rest) <= keep_tail:
-            log.info(
-                f'[BRIDGE] Compact skipped: {len(rest)} message(s) after the system '
-                f'prompt fit inside keep_tail={keep_tail}, nothing to drop'
-            )
-            return messages
-
+        from src.ai.context_budget import COMPACT_TAIL_RATIO, is_summary_message
+        _tail_budget = max(1, int(compaction_trigger_tokens(_budget_tokens) * COMPACT_TAIL_RATIO))
+        _start = compaction_tail_start(rest, keep_tail, _tail_budget)
         # The tail must not start with a tool result; move the boundary BACK to the assistant
         # turn that called it. Moving forward hit the end in agentic runs: "173 -> 5" kept
         # 3 of 50 messages and the model lost everything it had just done.
-        _start = len(rest) - keep_tail
         while _start > 0 and self._msg_role(rest[_start]) == 'tool':
             _start -= 1
-        if _start <= 0:
-            # The whole tail is tool output, so there is no safe cut: adding a
-            # summary here would grow the history without dropping anything.
-            log.info('[BRIDGE] Compact skipped: nothing but tool output to drop')
+        _first_droppable = 1 if rest and is_summary_message(rest[0]) else 0
+        if _start <= _first_droppable:
+            # Returned unchanged, so the caller can tell this was a no-op by
+            # object identity. Adding a summary here would grow the history
+            # without dropping anything.
+            log.info(
+                f'[BRIDGE] Compact skipped: the newest {len(rest) - _start} message(s) '
+                f'are all that is left to keep, nothing to drop'
+            )
             return messages
         tail: List[Any] = rest[_start:]
         dropped_count = len(rest) - len(tail)
@@ -6035,9 +6028,16 @@ Required behavior:
                 # Token budget, not a message count: 40 messages left a 400K
                 # window ~96% empty, so the meter read a few percent and a
                 # restart looked like the conversation had been wiped.
+                # The system prompt shares the window, so history gets what it leaves.
+                _hist_budget = max(1_000, min(
+                    history_budget_tokens(_limits.context_window),
+                    compaction_trigger_tokens(_limits.context_window)
+                    - estimate_messages_tokens(messages)
+                    - len(message) // 4,
+                ))
                 _hist_turns, _hist_omitted = select_restore_window(
                     _all_history,
-                    history_budget_tokens(_limits.context_window),
+                    _hist_budget,
                     max_messages=_HIST_WINDOW_CAP,
                 )
 
@@ -6149,13 +6149,14 @@ Required behavior:
             _cb: ToolCircuitBreaker = self._tool_circuit_breaker
             _executor: ToolExecutionEngine = self._tool_executor
 
-            _compacted_once = False  # Track if we already compacted
             # Compaction can return the message list untouched (every message
             # still fits inside keep_tail). Cap the attempts so a no-op cannot
             # re-run, re-checkpoint and re-warn on every remaining turn.
             _MAX_COMPACT_ATTEMPTS = 3
             _compact_attempts = 0
-            
+            # Set once compaction cannot get under the trigger, so it stops re-running.
+            _compact_futile = False
+
 
 # GPT-5.x Chat Completions can't use reasoning_effort + tools together (400). On
 # turn 0 do a reasoning-only pass (tools dropped, thought card renders), then retry
@@ -6263,7 +6264,7 @@ Required behavior:
 
                 _pre_compact = messages
                 if turn > 0 and _est_tokens > _trigger:
-                    if not _compacted_once and _compact_attempts < _MAX_COMPACT_ATTEMPTS:
+                    if not _compact_futile and _compact_attempts < _MAX_COMPACT_ATTEMPTS:
                         _compact_attempts += 1
                         log.warning(
                             f"[BRIDGE] Pre-overflow: {_est_tokens:,} tokens estimated "
@@ -6276,22 +6277,29 @@ Required behavior:
                         )
                         _before_compact = messages
                         messages = self._compact_messages(messages, PCM)
-                        # Latch compaction ONLY if the list really changed: _compact_messages returns the
-                        # SAME object when nothing fits to drop. Latching that no-op set _compacted_once=True
-                        # and left overflow uncaught.
-                        if messages is not _before_compact:
-                            _compacted_once = True
-                        else:
+                        # _compact_messages returns the SAME object when nothing fits to drop.
+                        if messages is _before_compact:
+                            _compact_futile = True
                             log.warning(
                                 f"[BRIDGE] Compaction made no change at {_est_tokens:,} tokens "
                                 f"(attempt {_compact_attempts}/{_MAX_COMPACT_ATTEMPTS})"
                             )
-                    elif _compacted_once and _est_tokens > _trigger + int(_window * 0.07):
-                        # Already compacted once and still well over: trim again.
+                    # Still over: shorten tool output instead of summarizing again. Re-running
+                    # the summary every turn dropped 3 messages and cost ~12 s per tool call.
+                    _after = self._estimate_message_tokens(messages)
+                    if _after > _trigger:
+                        _fitted = force_fit_messages(messages, _trigger)
+                        if _fitted is not None:
+                            messages = _fitted
+                            _after = self._estimate_message_tokens(messages)
+                    if _after > _trigger and not _compact_futile:
+                        _compact_futile = True
+                        _sys_tokens = estimate_messages_tokens(messages[:1])
                         log.warning(
-                            f"[BRIDGE] Post-compact overflow: {_est_tokens:,} tokens, aggressive trim"
+                            f"[BRIDGE] Context still {_after:,} tokens after compaction "
+                            f"(trigger {_trigger:,}); the system prompt alone is "
+                            f"{_sys_tokens:,} tokens, nothing more can be dropped"
                         )
-                        messages = self._compact_messages(messages, PCM)
 
                 # The meter must not keep showing the pre-compaction size.
                 if messages is not _pre_compact:
@@ -6324,6 +6332,9 @@ Required behavior:
 # Start with the core toolset: ~10k tokens saved/turn, 3-5s vs 10-15s, less
 # confusion. WebSearch/WebFetch stay (read-only).
                 core_names = _core_tool_names(getattr(self, "_telegram_paired", False))
+                # Skills load only when the user typed /name in this message.
+                if not _names_a_skill(message):
+                    core_names.discard("Skill")
 
                 # Task/team tools stay out to save ~500+ lines of JSON per turn.
                 active_tool_defs = _filter_tool_definitions(list(tool_defs), core_names)
@@ -12041,9 +12052,8 @@ Required behavior:
     async def _dispatch_skill(self, tool_id: str, args: Dict[str, Any]) -> ToolResult:
         """Skill tool, on-demand loading of an engineering skill's full text.
 
-        Progressive disclosure: the system prompt carries only each skill's NAME
-        and one-line description (the router); the body enters the context only
-        when the model asks for it here.
+        Offered only when the user typed /name; the system prompt carries no
+        skills, so the body enters the context only here.
         """
         try:
             from src.agent.src.skills.cortex_skill import get_skills_manager
@@ -12060,10 +12070,6 @@ Required behavior:
                 msg = (f"Unknown skill '{name}'. " if name else "") + \
                       "Available skills:\n" + listing
                 return ToolResult(tool_id=tool_id, result={"skills": msg})
-            # If a skill is already toggled ON its body is in the system prompt under Active
-            # Skills; returning it wasted 14,750 chars (~3.7k tokens) and duplicated
-            # instructions. Point at the copy it already has.
-            _already_on = skill.name in sm.active_skill_names()
             # If the skill ships reference files beside its SKILL.md (large
             # skills split detail into references/), tell the agent the real
             # on-disk folder so it can Read them when a step calls for it.
@@ -12132,26 +12138,7 @@ Required behavior:
             # wired up. Keeps the dispatcher drivable with a minimal object.
             _announce = getattr(self, "_announce_skill_in_use", None)
             if _announce is not None:
-                _announce(skill.name, _already_on)
-
-            if _already_on:
-                log.info(
-                    f"[SKILL] Already active, not re-sent: {skill.name} "
-                    f"(saved {len(skill.prompt_template)} chars "
-                    f"~{len(skill.prompt_template)//4} tokens)"
-                )
-                return ToolResult(tool_id=tool_id, result={
-                    "name": skill.name,
-                    "already_active": True,
-                    "instructions": (
-                        f"SKILL ALREADY ACTIVE: {skill.name}\n"
-                        f"Its full instructions are already in your system prompt, "
-                        f"under \"Active Skills\". Scroll up and follow them, they "
-                        f"have NOT been repeated here on purpose, so do not treat "
-                        f"this as a failure to load and do not call Skill again for "
-                        f"this name.{_ref_note}"
-                    ),
-                })
+                _announce(skill.name, False)
 
             log.info(
                 f"[SKILL] Loaded on demand: {skill.name} "
@@ -15573,10 +15560,11 @@ Required behavior:
                             + "\n\nSHORT-TERM MEMORY (todos and files from this chat):\n"
                             + (snap['facts'] or '(none)')
                             + "\n\nTHIS CHAT:\n" + snap['transcript'][:24000])
-                    resp = provider.chat(
+                    resp = self._summary_chat(
+                        provider, model,
                         [_PCM(role='system', content=self._SNAPSHOT_SYSTEM),
                          _PCM(role='user', content=user)],
-                        model=model, temperature=0.2, max_tokens=1400, stream=False)
+                        1400, 'New Chat')
                     if resp and not getattr(resp, 'error', None):
                         txt = (resp.content or '').strip()
                         if len(txt) > 60:
@@ -15800,9 +15788,10 @@ Required behavior:
                 return None
             _user = ("Summarize ONLY what was accomplished in this session (not the dialogue):\n\n"
                      + _filtered_transcript[:24000])
-            resp = provider.chat(
+            resp = self._summary_chat(
+                provider, model,
                 [_PCM(role='system', content=_sys), _PCM(role='user', content=_user)],
-                model=model, temperature=0.2, max_tokens=1200, stream=False,
+                1200, 'Session memory',
             )
             if resp and not getattr(resp, 'error', None):
                 _txt = (resp.content or '').strip()
@@ -15847,6 +15836,36 @@ Required behavior:
                 parts.append(f"[Tool result]: {text[:2000]}")
         return "\n\n".join(parts)
 
+    def _summary_chat(self, provider: Any, model: str, messages: List[Any],
+                      max_tokens: int, label: str) -> Any:
+        """One non-streaming summary call that leaves room for the answer.
+
+        chat() drops the reasoning stream, and max_tokens counts reasoning: with
+        1,500 tokens tencent/hy4-flash spent every token thinking and returned
+        an empty summary after ~13 s. Reasoning is switched off where the API
+        takes it (OpenRouter and its dynamic providers), and the cap gets extra
+        room for models that reason anyway.
+        """
+        from src.ai.providers.openrouter_provider import OpenRouterProvider
+
+        kwargs: Dict[str, Any] = {}
+        if isinstance(provider, OpenRouterProvider):
+            kwargs["reasoning"] = {"enabled": False}
+        limit = max_tokens + _SUMMARY_REASONING_ROOM
+        resp = provider.chat(messages, model=model, temperature=0.2,
+                             max_tokens=limit, stream=False, **kwargs)
+        if kwargs and (resp is None or getattr(resp, 'error', None)):
+            # A model that cannot switch reasoning off may refuse the field.
+            resp = provider.chat(messages, model=model, temperature=0.2,
+                                 max_tokens=limit, stream=False)
+        _err = getattr(resp, 'error', None) if resp is not None else 'no response'
+        if _err or not (getattr(resp, 'content', '') or '').strip():
+            log.warning(
+                f"[SUMMARY] {label} summary from {model} came back empty "
+                f"(error={_err!r}, output tokens={getattr(resp, 'output_tokens', 0)})"
+            )
+        return resp
+
     def _llm_compact_summary(self, messages: List[Any], previous_summary: Optional[str] = None,
                              split_turn: bool = False) -> Optional[str]:
         """One LLM call turning the dropped messages into a checkpoint summary.
@@ -15880,10 +15899,11 @@ Required behavior:
             prompt_parts.append(SUMMARY_UPDATE_PROMPT if previous_summary else SUMMARY_PROMPT)
             if split_turn:
                 prompt_parts.append(SUMMARY_SPLIT_NOTE)
-            resp = provider.chat(
+            resp = self._summary_chat(
+                provider, model,
                 [_PCM(role='system', content=SUMMARY_SYSTEM_PROMPT),
                  _PCM(role='user', content="\n\n".join(prompt_parts))],
-                model=model, temperature=0.2, max_tokens=1500, stream=False,
+                1500, 'Compaction',
             )
             if resp and not getattr(resp, 'error', None):
                 text = (resp.content or '').strip()
@@ -16540,93 +16560,6 @@ def update_cortex_project_memory(
         return False
 
 
-# Above this many OFF skills the router drops descriptions and lists names
-# only, so a big skill library cannot inflate every request.
-_ROUTER_DESC_LIMIT = 40
-# How many descriptions to spend the prompt budget on once the library is
-# past _ROUTER_DESC_LIMIT. 30 x ~160 chars is ~1.2k tokens, the same order as
-# the old names-only block, but the model can actually choose from it.
-_ROUTER_TOP_K = 30
-
-
-def get_skill_router_block(query: str = "") -> str:
-    """Compact skill router for the system prompt.
-
-    Lists every INACTIVE skill as name + one-line description with the
-    instruction to load it via the Skill tool when the task matches. Active
-    skills are excluded (their bodies are already injected).
-    """
-    if not _HAS_SKILLS:
-        return ""
-    try:
-        sm = get_skills_manager()
-        active = sm.active_skill_names()
-        names = sorted(s.name for s in sm.list_skills() if s.name not in active)
-        if not names:
-            return ""
-
-        header = (
-            "## Skills available on demand\n"
-            "Proven working methods you can load with the Skill tool. When the "
-            "current task matches one, call Skill(name) FIRST and follow the "
-            "returned instructions, do not wing a task a skill covers.\n"
-        )
-
-        # With a large library, one-line descriptions don't fit: 192 skills x 160 chars cost
-        # ~8k tokens EVERY request. Past a threshold list bare names (self-describing) and
-        # let Skill(name) return the description with the body; the block stays ~1k tokens.
-        if len(names) > _ROUTER_DESC_LIMIT:
-            # A bare 250+ name list isn't a router: the model can't tell brandkit from gpt-taste
-            # without opening each, so it skips the block and the user names skills by hand.
-            # Rank against what the user asked, spend the description budget on plausible ones,
-            # keep the rest as names so nothing is unreachable.
-            ranked: List[str] = []
-            if query:
-                try:
-                    from src.ui.skill_search import rank_for_prompt
-                    rows = [{"name": n,
-                             "description": (getattr(sm.get_skill(n), "description", "") or "")}
-                            for n in names]
-                    ranked = [r["name"] for r in
-                              rank_for_prompt(rows, query, limit=_ROUTER_TOP_K)]
-                except Exception as e:
-                    log.debug(f"[BRIDGE] Skill ranking failed, names only: {e}")
-            if not ranked:
-                return (
-                    header
-                    + "Names only (the library is large). Call Skill(name) to read "
-                      "what one does before using it.\n"
-                    + ", ".join(names)
-                )
-            top_rows = []
-            for name in ranked:
-                skill = sm.get_skill(name)
-                desc = (getattr(skill, "description", "") or "").strip().replace("\n", " ")
-                if len(desc) > 160:
-                    desc = desc[:157] + "..."
-                top_rows.append(f"- {name}: {desc}")
-            rest = [n for n in names if n not in set(ranked)]
-            out = (header
-                   + "Most relevant to this request:\n"
-                   + "\n".join(top_rows))
-            if rest:
-                out += ("\n\nAlso installed (names only, call Skill(name) to "
-                        "read what one does):\n" + ", ".join(rest))
-            return out
-
-        rows = []
-        for name in names:
-            skill = sm.get_skill(name)
-            desc = (getattr(skill, "description", "") or "").strip().replace("\n", " ")
-            if len(desc) > 160:
-                desc = desc[:157] + "..."
-            rows.append(f"- {name}: {desc}")
-        return header + "\n".join(rows)
-    except Exception as e:
-        log.debug(f"[BRIDGE] Skill router block failed: {e}")
-        return ""
-
-
 _VERBOSITY_RULES = {
     "concise": (
         "Length: CONCISE. The user chose short answers in Settings; this overrides any "
@@ -16732,16 +16665,14 @@ def get_all_system_prompt_extras(
     active_files: Optional[List[str]] = None,
     user_message: str = "",
 ) -> str:
-    """Get combined system prompt injections from skills + rules + project context.
+    """Get combined system prompt injections from rules + project context.
 
-    Includes active skills, the rules that apply to *active_files* (AGENTS.md),
-    and .cortex/ project context (rules.md, context.md, commands.md,
-    memory.json, ignore.txt).
+    Includes the rules that apply to *active_files* (AGENTS.md) and .cortex/
+    project context (rules.md, context.md, commands.md, memory.json,
+    ignore.txt). Skills are left out: switched-on skills once added 528K chars
+    to every request; a skill now loads only when the user types /name.
     """
     parts: List[str] = []
-    skills_block = get_active_skills_prompt_block()
-    if skills_block:
-        parts.append(skills_block)
     rules_block = get_active_rules_prompt_block(active_files, user_message)
     if rules_block:
         parts.append(rules_block)

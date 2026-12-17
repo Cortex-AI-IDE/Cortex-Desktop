@@ -224,8 +224,10 @@
 
   /* ═══════ Skills ═══════
      Same list AI > Browse Skills shows, from the same list_skills() in
-     agent_bridge, so the two can never disagree about what exists or
-     what is on. */
+     agent_bridge, so the two can never disagree about what exists. */
+  // Skills reach the model only when typed as /name, so there is no switch.
+  const SKILLS_USAGE_NOTE = "Skills run only when you type /name in the chat. "
+    + "Nothing is sent to the model otherwise.";
   let _skills = [];
   let _skillOrder = null;   // ranked names while searching, null = show all
   let _skillQuery = "";
@@ -240,24 +242,13 @@
       return;
     }
     // While searching, show the ranked subset. Names come back best-first
-    // and are mapped onto the objects already held here, so the toggle
-    // states stay exactly as known.
+    // and are mapped onto the objects already held here.
     const byName = new Map(_skills.map(s => [s.name, s]));
     const visible = _skillOrder
       ? _skillOrder.map(n => byName.get(n)).filter(Boolean)
       : _skills;
-    // Cost counts every enabled skill, not just the visible ones: a
-    // filtered-out skill is still sent with each request.
-    const on = _skills.filter(s => s.active);
     const cost = $("skillsCost");
-    if (cost) {
-      // An enabled skill is pasted into every request, so show what the
-      // current selection actually costs rather than a generic warning.
-      const chars = on.reduce((n, s) => n + (s.chars || 0), 0);
-      cost.textContent = on.length
-        ? `${on.length} skill${on.length > 1 ? "s" : ""} enabled, about ${Math.round(chars / 4).toLocaleString()} tokens added to every request.`
-        : "No skills enabled. An enabled skill is added to every request.";
-    }
+    if (cost) cost.textContent = SKILLS_USAGE_NOTE;
     if (!visible.length) {
       host.innerHTML = `<p class="skills-empty">No skills match &ldquo;${esc(_skillQuery)}&rdquo;.</p>`;
       return;
@@ -270,39 +261,8 @@
           <div class="skill-desc">${esc(s.description || "")}</div>
           <div class="skill-meta">${tags}</div>
         </div>
-        <label class="switch">
-          <input type="checkbox" data-skill="${esc(s.name)}"${s.active ? " checked" : ""}>
-          <span class="switch-slider"></span>
-        </label>
       </div>`;
     }).join("");
-
-    host.querySelectorAll("input[data-skill]").forEach(cb => {
-      cb.addEventListener("change", () => {
-        const name = cb.dataset.skill;
-        cb.disabled = true;
-        callBridge(["toggleSkill"], [name]).then(raw => {
-          const r = typeof raw === "string" ? JSON.parse(raw || "{}") : (raw || {});
-          cb.disabled = false;
-          if (!r.ok) {
-            // Snap back to the real state instead of leaving the switch
-            // showing something the agent will not actually do.
-            cb.checked = !cb.checked;
-            showToast("Could not change " + name);
-            return;
-          }
-          cb.checked = !!r.active;
-          const hit = _skills.find(s => s.name === name);
-          if (hit) hit.active = !!r.active;
-          renderSkills();
-          showToast(`${name} ${r.active ? "enabled" : "disabled"}`);
-        }).catch(() => {
-          cb.disabled = false;
-          cb.checked = !cb.checked;
-          showToast("Could not change " + name);
-        });
-      });
-    });
   }
 
   /* Ranking is done by src/ui/skill_search.py, the same one the rest of

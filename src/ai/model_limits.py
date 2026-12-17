@@ -192,6 +192,9 @@ _REGISTRY: List[Tuple[str, int, int]] = [
     ("x-ai/grok-4.5",              500_000,  32_768),
     ("x-ai/grok-4.3",            1_000_000,  65_536),
     ("x-ai/grok",                1_000_000,  65_536),   # catch-all
+
+# Tencent Hunyuan (OpenRouter): context_length 1048576, max_completion_tokens 65536.
+    ("tencent/hy4",              1_048_576,  65_536),   # also hy4-flash
 ]
 # fmt: on
 

@@ -218,6 +218,29 @@ def history_budget_tokens(context_window: int) -> int:
     return max(1_000, int(compaction_trigger_tokens(context_window) * HISTORY_BUDGET_RATIO))
 
 
+# Share of the compaction trigger the kept tail may use after a compaction.
+COMPACT_TAIL_RATIO = 0.25
+
+
+def compaction_tail_start(messages: Sequence[Any], max_messages: int, budget_tokens: int) -> int:
+    """Index where the tail kept by compaction starts.
+
+    The tail is the newest messages within both *max_messages* and
+    *budget_tokens*. Counting messages alone kept 30 large file reads, so every
+    compaction ended over the window and the next tool call compacted again.
+    The newest message is always kept.
+    """
+    start = len(messages)
+    total = 0
+    while start > 0 and len(messages) - start < max_messages:
+        cost = estimate_message_tokens(messages[start - 1])
+        if start < len(messages) and total + cost > budget_tokens:
+            break
+        total += cost
+        start -= 1
+    return start
+
+
 def select_restore_window(
     messages: List[Any],
     budget_tokens: int,

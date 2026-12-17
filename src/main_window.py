@@ -11247,20 +11247,19 @@ class CortexMainWindow(QMainWindow):
     
     def _show_skills_browser(self):
         """Show skills browser dialog, lists real skills from the skills
-        manager with active-state checkboxes.
+        manager. Skills run only when typed as /name, so there is no switch.
 
         BUG history: this called self._ai_agent.get_available_skills(), a
         method that has never existed on CortexAgentBridge, every open
         crashed with AttributeError, so both AI > Browse Skills… and
         Help > Skills appeared dead. The real API is the module-level
-        list_skills()/toggle_skill() in src.ai.agent_bridge.
+        list_skills() in src.ai.agent_bridge.
         """
-        from src.ai.agent_bridge import list_skills, toggle_skill
+        from src.ai.agent_bridge import list_skills
         from src.ui.dialogs.skills_browser import SkillsBrowserDialog
 
         dlg = SkillsBrowserDialog(
             list_skills_fn=list_skills,
-            toggle_skill_fn=toggle_skill,
             is_dark=self._theme_manager.is_dark,
             parent=self,
             # "Edit skill" opens the file in the real editor. Bundled skills arrive as a

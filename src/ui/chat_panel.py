@@ -8722,8 +8722,8 @@ class InputArea(QWidget):
         if getattr(self, '_slash_skills_cache', None) is None:
             try:
                 from src.ai.agent_bridge import list_skills
-                # Every installed skill: bare "/" shows the enabled shortlist, typing searches
-                # all (see menu_skills). Re-read each slash session so toggles/installs appear.
+                # Every installed skill (see menu_skills). Re-read each slash session so
+                # new installs appear.
                 self._slash_skills_cache = list_skills()
             except Exception:
                 self._slash_skills_cache = []

@@ -1,7 +1,7 @@
 """Skills Browser, a designed panel for enabling agent skills.
 
 Replaces the raw QListWidget checkbox dump. Each skill is a card with an
-iOS-style toggle, a live count of what is active, a search box, and a
+a count of what is installed, a search box, and a
 detail pane that shows the selected skill's full purpose. Theme-aware
 (light/dark), keyboard-accessible, no external assets.
 """
@@ -9,55 +9,21 @@ from __future__ import annotations
 
 from typing import Callable, Dict, List, Optional
 
-from PyQt6.QtCore import Qt, QRectF, QPropertyAnimation, QEasingCurve, pyqtProperty, pyqtSignal
-from PyQt6.QtGui import QColor, QPainter, QFont
+from PyQt6.QtCore import Qt, pyqtSignal
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QLineEdit,
     QScrollArea, QWidget, QFrame, QSizePolicy,
 )
 
 
-# Show the cost of enabled skills: each body is pasted into EVERY request,
-# 27 enabled measured 184,682 chars (~46k tokens) per message, invisible in a
-# toggle list. The banner makes it visible at decision time.
 CHARS_PER_TOKEN = 4          # rough but stable across these English bodies
-WARN_TOKENS = 8_000          # noticeable on the bill
-HEAVY_TOKENS = 25_000        # crowds out the actual conversation
+# Shown above the list: skills reach the model only through /name.
+USAGE_NOTE = ("Skills run only when you type /name in the chat. "
+              "Nothing is sent to the model otherwise.")
 
 
 def estimate_tokens(chars: int) -> int:
     return max(0, int(chars)) // CHARS_PER_TOKEN
-
-
-def cost_severity(tokens: int) -> str:
-    if tokens >= HEAVY_TOKENS:
-        return "heavy"
-    if tokens >= WARN_TOKENS:
-        return "warn"
-    return "ok"
-
-
-def format_cost_banner(skills: List[dict]) -> tuple:
-    """(text, severity) for the banner above the skill list.
-
-    Counts only ENABLED skills, the off ones cost nothing until the agent
-    loads them itself.
-    """
-    on = [s for s in skills if s.get("active")]
-    if not on:
-        return ("Nothing is switched on, so nothing is added to your messages. "
-                "The agent still loads a skill by itself when a task needs one.", "ok")
-
-    tokens = estimate_tokens(sum(int(s.get("chars") or 0) for s in on))
-    word = "skill" if len(on) == 1 else "skills"
-    base = f"{len(on)} {word} on · about {tokens:,} tokens added to every message"
-    sev = cost_severity(tokens)
-    if sev == "heavy":
-        return (base + ", that is a lot. Switch off what you are not using "
-                       "today; the agent can still load those on its own.", sev)
-    if sev == "warn":
-        return (base + ", getting heavy. Keep only the ones you need.", sev)
-    return (base + ".", sev)
 
 
 # Users can open any skill (rendered/raw SKILL.md) and edit it, following the
@@ -153,107 +119,25 @@ def _palette(is_dark: bool) -> Dict[str, str]:
         return dict(
             bg="#141414", card="#1d1d1f", card_hover="#242427", border="#2c2c30",
             text="#ececec", sub="#9a9aa0", accent="#5B8CFF", accent_soft="#2a3350",
-            track_off="#3a3a3e", knob="#f4f4f5", detail_bg="#18181a",
-            warn_bg="#2a2312", warn_fg="#e0b341",
-            heavy_bg="#2e1618", heavy_fg="#f0736f",
+            detail_bg="#18181a",
         )
     return dict(
         bg="#faf9f7", card="#ffffff", card_hover="#f4f2ee", border="#e4e0d8",
         text="#26231d", sub="#6b675f", accent="#3b6fe0", accent_soft="#e6edff",
-        track_off="#d2cec6", knob="#ffffff", detail_bg="#f4f2ee",
-        warn_bg="#fdf4e0", warn_fg="#8a5d00",
-        heavy_bg="#fdeceb", heavy_fg="#a3231e",
+        detail_bg="#f4f2ee",
     )
-
-
-# iOS style toggle switch
-class ToggleSwitch(QWidget):
-    """A painted on/off switch with a sliding knob. Emits toggled(bool)."""
-    toggled = pyqtSignal(bool)
-
-    def __init__(self, checked: bool, colors: Dict[str, str], parent=None):
-        super().__init__(parent)
-        self._checked = checked
-        self._c = colors
-        self._offset = 1.0 if checked else 0.0
-        self.setFixedSize(44, 26)
-        self.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
-        self._anim = QPropertyAnimation(self, b"offset", self)
-        self._anim.setDuration(150)
-        self._anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
-
-    def isChecked(self) -> bool:
-        return self._checked
-
-    def setChecked(self, value: bool, animate: bool = True):
-        if value == self._checked:
-            return
-        self._checked = value
-        target = 1.0 if value else 0.0
-        if animate:
-            self._anim.stop()
-            self._anim.setStartValue(self._offset)
-            self._anim.setEndValue(target)
-            self._anim.start()
-        else:
-            self._offset = target
-            self.update()
-
-    def _get_offset(self) -> float:
-        return self._offset
-
-    def _set_offset(self, v: float):
-        self._offset = v
-        self.update()
-
-    offset = pyqtProperty(float, _get_offset, _set_offset)
-
-    def mousePressEvent(self, a0):
-        self.setChecked(not self._checked)
-        self.toggled.emit(self._checked)
-
-    def keyPressEvent(self, a0):
-        if a0 is not None and a0.key() in (Qt.Key.Key_Space, Qt.Key.Key_Return, Qt.Key.Key_Enter):
-            self.setChecked(not self._checked)
-            self.toggled.emit(self._checked)
-        else:
-            super().keyPressEvent(a0)
-
-    def paintEvent(self, a0):
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        w, h = self.width(), self.height()
-        # track
-        off = QColor(self._c["track_off"])
-        on = QColor(self._c["accent"])
-        track = QColor(
-            int(off.red() + (on.red() - off.red()) * self._offset),
-            int(off.green() + (on.green() - off.green()) * self._offset),
-            int(off.blue() + (on.blue() - off.blue()) * self._offset),
-        )
-        p.setBrush(track)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.drawRoundedRect(QRectF(0, 0, w, h), h / 2, h / 2)
-        # knob
-        d = h - 6
-        x = 3 + self._offset * (w - d - 6)
-        p.setBrush(QColor(self._c["knob"]))
-        p.drawEllipse(QRectF(x, 3, d, d))
-        p.end()
 
 
 # A label that truncates its text to the available width
 class ElidingLabel(QLabel):
     """QLabel that shows an ellipsis instead of forcing its row wider than
-    the panel. Without this, a long description pushed the toggle switch off
-    the right edge, it only appeared after horizontal scrolling."""
+    the panel. Without this, a long description pushed the row wider than
+    the panel, so it only fitted after horizontal scrolling."""
 
     def __init__(self, text: str = "", parent=None):
         super().__init__(parent)
         self._full = text
-        # Ignored width ⇒ the label never demands more room than it is given,
-        # so the switch beside it is always laid out and visible.
+        # Ignored width: the label never demands more room than it is given.
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.setMinimumWidth(40)
         self._render()
@@ -275,7 +159,6 @@ class ElidingLabel(QLabel):
 # One skill row
 class SkillCard(QFrame):
     selected = pyqtSignal(str)
-    toggled = pyqtSignal(str, bool)
 
     def __init__(self, skill: dict, colors: Dict[str, str], parent=None):
         super().__init__(parent)
@@ -301,16 +184,6 @@ class SkillCard(QFrame):
         txt.addWidget(sub_lbl)
         row.addLayout(txt, 1)
 
-        self._switch = ToggleSwitch(bool(skill.get("active")), colors)
-        self._switch.toggled.connect(lambda v: self.toggled.emit(self._name, v))
-        row.addWidget(self._switch, 0, Qt.AlignmentFlag.AlignVCenter)
-
-    def set_active(self, value: bool):
-        self._switch.setChecked(value, animate=False)
-
-    def is_active(self) -> bool:
-        return self._switch.isChecked()
-
     def mousePressEvent(self, a0):
         self.selected.emit(self._name)
         super().mousePressEvent(a0)
@@ -319,11 +192,9 @@ class SkillCard(QFrame):
 # Dialog
 class SkillsBrowserDialog(QDialog):
     def __init__(self, list_skills_fn: Callable[[], List[dict]],
-                 toggle_skill_fn: Callable[[str], Optional[bool]],
                  is_dark: bool = True, parent=None,
                  open_file_fn: Optional[Callable[[str], None]] = None):
         super().__init__(parent)
-        self._toggle = toggle_skill_fn
         self._open_file_fn = open_file_fn
         self._c = _palette(is_dark)
         self._skills = sorted(list_skills_fn(), key=lambda s: s["name"])
@@ -356,11 +227,9 @@ class SkillsBrowserDialog(QDialog):
         hv.addWidget(search)
         root.addWidget(head)
 
-        # Cost banner, sits directly above the toggles, updates on every flip.
-        self._banner = QLabel()
+        self._banner = QLabel(USAGE_NOTE)
         self._banner.setObjectName("costBanner")
         self._banner.setWordWrap(True)
-        self._banner.setProperty("sev", "ok")
         root.addWidget(self._banner)
 
         # Body: scrollable card list (left) + detail pane (right)
@@ -386,7 +255,6 @@ class SkillsBrowserDialog(QDialog):
             for s in self._skills:
                 card = SkillCard(s, self._c)
                 card.selected.connect(self._show_detail)
-                card.toggled.connect(self._on_toggle)
                 self._cards[s["name"]] = card
                 self._list_v.addWidget(card)
             self._list_v.addStretch(1)
@@ -434,8 +302,7 @@ class SkillsBrowserDialog(QDialog):
         # Footer
         foot = QWidget(); foot.setObjectName("foot")
         fv = QHBoxLayout(foot); fv.setContentsMargins(22, 12, 22, 16)
-        hint = QLabel("Enabled skills guide the agent on every message. "
-                      "Left off, the agent still loads a skill on its own when a task needs it.")
+        hint = QLabel("Type / in the chat input to pick one or more skills for a message.")
         hint.setObjectName("footHint"); hint.setWordWrap(True)
         fv.addWidget(hint, 1)
         close = QPushButton("Done"); close.setObjectName("doneBtn")
@@ -446,51 +313,9 @@ class SkillsBrowserDialog(QDialog):
         self._update_count()
 
     # -- behavior --
-    def _active_count(self) -> int:
-        return sum(1 for c in self._cards.values() if c.is_active())
-
-    def _live_skills(self) -> List[dict]:
-        """Skill dicts with `active` taken from the toggles as they are NOW,
-        so the banner reflects the flip that just happened rather than the
-        state the dialog opened with."""
-        out = []
-        for s in self._skills:
-            card = self._cards.get(s["name"])
-            out.append({**s, "active": card.is_active() if card else s.get("active")})
-        return out
-
     def _update_count(self):
-        n, total = self._active_count(), len(self._skills)
-        if total == 0:
-            self._count.setText("")
-        elif n == 0:
-            self._count.setText(f"{total} available · none enabled, the agent auto-loads as needed")
-        else:
-            self._count.setText(f"{n} of {total} enabled")
-        self._update_banner()
-
-    def _update_banner(self):
-        if not hasattr(self, "_banner"):
-            return
-        text, sev = format_cost_banner(self._live_skills())
-        self._banner.setText(text)
-        if self._banner.property("sev") != sev:
-            self._banner.setProperty("sev", sev)
-            # Qt does not restyle on a property change by itself.
-            self._banner.style().unpolish(self._banner)
-            self._banner.style().polish(self._banner)
-
-    def _on_toggle(self, name: str, want: bool):
-        result = self._toggle(name)
-        card = self._cards.get(name)
-        if card is None:
-            return
-        if result is None:            # toggle failed, snap back
-            card.set_active(not want)
-        else:
-            card.set_active(result)
-        self._update_count()
-        self._show_detail(name)
+        total = len(self._skills)
+        self._count.setText(f"{total} installed" if total else "")
 
 # Skill body viewer / editor
     def _load_body(self):
@@ -529,17 +354,15 @@ class SkillsBrowserDialog(QDialog):
     def _show_detail(self, name: str):
         s = self._by_name.get(name) or {}
         self._current_name = name
-        active = self._cards[name].is_active() if name in self._cards else s.get("active")
         pretty = name.replace("-", " ").title()
         tok = estimate_tokens(int(s.get("chars") or 0))
-        state = (f"● Enabled, adding ~{tok:,} tokens to every message" if active
-                 else f"○ Off, costs nothing until used (~{tok:,} tokens if switched on)")
+        state = f"Type /{s.get('token') or name} to use it (~{tok:,} tokens when loaded)"
         # Keep the header compact (title + state): description/tags already lead the
         # SKILL.md body, and the old header paragraph left the actual skill a four-
         # line strip at the bottom (field screenshot). The body is the point.
         parts = [
             f'<div style="font-size:16px;font-weight:700;margin-bottom:2px;">{pretty}</div>',
-            f'<div style="color:{self._c["accent"] if active else self._c["sub"]};'
+            f'<div style="color:{self._c["sub"]};'
             f'font-size:12px;">{state}</div>',
         ]
         self._detail.setText("".join(parts))
@@ -596,22 +419,11 @@ class SkillsBrowserDialog(QDialog):
                 padding:8px 12px; font-size:13px; margin-top:8px;
             }}
             #search:focus {{ border:1px solid {c['accent']}; }}
-            /* Cost banner, one calm line at "ok", amber at "warn", red at
-               "heavy". Left rule carries the colour so the text stays
-               readable in both themes. */
             #costBanner {{
                 font-size:12px; padding:10px 22px;
                 border-bottom:1px solid {c['border']};
                 background:{c['card']}; color:{c['sub']};
-                border-left:3px solid {c['border']};
-            }}
-            #costBanner[sev="warn"] {{
-                background:{c['warn_bg']}; color:{c['warn_fg']};
-                border-left:3px solid {c['warn_fg']};
-            }}
-            #costBanner[sev="heavy"] {{
-                background:{c['heavy_bg']}; color:{c['heavy_fg']};
-                border-left:3px solid {c['heavy_fg']};
+                border-left:3px solid {c['accent']};
             }}
             #scroll, #listHolder, #detailWrap {{ background:{c['bg']}; border:none; }}
             #detailWrap {{ background:{c['detail_bg']}; border-left:1px solid {c['border']}; }}
