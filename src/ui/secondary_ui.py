@@ -689,8 +689,27 @@ class UpdatePill(QWidget):
             open_update(self._notice)
 
 
+def _fmt_tokens(n: int) -> str:
+    """Window size, short: 128000 -> "128K", 1048576 -> "1M", 1500000 -> "1.5M"."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        return "0"
+    if n >= 999_500:  # rounds into the M tier, so say 1M rather than 1000K
+        text = f"{n / 1_000_000:.1f}".rstrip("0").rstrip(".")
+        return f"{text}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.0f}K"
+    return f"{n:,}"
+
+
 class ContextBar(QFrame):
-    """Displays token budget / context usage."""
+    """Displays token budget / context usage.
+
+    Shows what is about to be sent against the window it has to fit in, so the
+    number is checkable: "209,552 / 1M · 20%". The breakdown of where those
+    tokens went lives in the tooltip.
+    """
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -715,6 +734,8 @@ class ContextBar(QFrame):
         self._usage.setStyleSheet(f"color:{T['muted']};font-size:{T['font_size_xxs']};")
         self._provider = QLabel("")
         self._provider.setStyleSheet(f"color:{T['mono_muted']};font-size:{T['font_size_xxs']};")
+        self._breakdown = ""
+        self._base_tip = ""
 
         h.addWidget(self._label)
         h.addWidget(self._bar, 1)
@@ -734,6 +755,8 @@ class ContextBar(QFrame):
 
     def update_budget(self, used: int, budget: int, provider: str = ""):
         """Update the context budget display."""
+        used = max(0, int(used or 0))
+        budget = int(budget or 0)
         pct = int(used / budget * 100) if budget > 0 else 0
         self._bar.setValue(min(pct, 100))
         # Never hide the bar (see __init__): at 0% only the track goes
@@ -746,6 +769,23 @@ class ContextBar(QFrame):
             self._style(0.0, T['accent'])
         else:
             self._style(0.3, T['accent'])
-        self._usage.setText(f"{pct}%")
+        # A budget of 1 is the new-chat reset: show a plain 0%, not "0 / 1".
+        if budget > 1:
+            self._usage.setText(f"{used:,} / {_fmt_tokens(budget)} · {pct}%")
+            self._base_tip = f"Context {used:,} of {budget:,} tokens ({pct}%)"
+        else:
+            self._usage.setText(f"{pct}%")
+            self._base_tip = "Context 0 tokens (new chat)"
+        self._apply_tooltip()
         if provider:
             self._provider.setText(provider)
+
+    def set_breakdown(self, text: str):
+        """Detail lines for the tooltip, from the bridge's own accounting."""
+        self._breakdown = text or ""
+        self._apply_tooltip()
+
+    def _apply_tooltip(self):
+        base = getattr(self, '_base_tip', '')
+        tip = f"{base}\n\n{self._breakdown}" if self._breakdown else base
+        self.setToolTip(tip)

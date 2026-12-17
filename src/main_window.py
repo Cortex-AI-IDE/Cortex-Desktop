@@ -33,7 +33,6 @@ from src.ui.cursor_split_handle import CursorSplitter
 from src.core.project_manager import ProjectManager
 from src.core.file_manager import FileManager
 from src.core.session_manager import SessionManager
-from src.core.codebase_index import get_codebase_index
 # Agent bridge - connects Cortex to agent module
 try:
     from src.ai.agent_bridge import get_agent_bridge as AIAgent
@@ -812,7 +811,6 @@ class CortexMainWindow(QMainWindow):
         self._file_tracker = None
         self._diff_window = DiffWindow(self)
         self._changed_files_panel = None  # ChangedFilesPanel not available in dev source
-        self._codebase_index = None
         self._inline_edit_context = None
         # Live Server removed in AI-first mode
         self._live_server = None
@@ -2920,6 +2918,7 @@ class CortexMainWindow(QMainWindow):
             self._ai_agent.turn_limit_hit.connect(self._ai_chat.on_turn_limit_hit)
             # Token budget: real-time context usage bar
             self._ai_agent.context_budget_update.connect(self._ai_chat.on_context_budget_update)
+            self._ai_agent.context_breakdown_update.connect(self._ai_chat.on_context_breakdown_update)
             # Permission gate: agent → chat UI shows card; user response → agent continues
             self._ai_agent.permission_requested.connect(self._ai_chat._on_permission_request)
             self._ai_chat.permission_decided.connect(self._ai_agent.on_permission_respond)
@@ -9614,9 +9613,7 @@ class CortexMainWindow(QMainWindow):
         self._ai_agent._chat_context_restored = False
         log.info("   ✓ Reset chat context restore flag for new project")
         
-        # 6. Clear codebase index
-        self._codebase_index = None
-        log.info("   ✓ Cleared codebase index")
+        # 6. Codebase index removed with the symbol index feature
         
         # 7. Prepare terminals for new project (will set CWD after cleanup)
         log.info("   ✓ Prepared terminals for new project")
@@ -9816,8 +9813,6 @@ class CortexMainWindow(QMainWindow):
             repo_ok = self._git_manager.set_repository(folder_path)
             log.info(f"[GIT] Repository set on project-opened: {folder_path} (ok={repo_ok})")
         
-        # Reset codebase index for new project
-        self._codebase_index = None
         
         # Clear old chat and load the new project's history. Roll the agent session id first:
         # create_session() is INSERT OR IGNORE, so a carried-over id would attach this
@@ -9874,10 +9869,7 @@ class CortexMainWindow(QMainWindow):
     def _start_project_context_scan(self, folder_path: str):
         """Start background project scanning for instant AI awareness."""
         from src.ai.project_context import build_project_context
-        
-        # Show indexing status in chat
-        self._ai_chat.show_indexing_status("Indexing project...")
-        
+
         def on_context_ready(ctx):
             """Called when background scan finishes."""
             from PyQt6.QtCore import QMetaObject, Qt
@@ -9891,77 +9883,15 @@ class CortexMainWindow(QMainWindow):
         
         self._context_builder = build_project_context(folder_path, on_context_ready)
 
-# Start semantic indexing after the startup storm: tree walk + embeddings compete with
-# the GUI. A fixed delay failed (restore ~14s hit a 4s timer); poll the stability
-# engine and start when not pressured, or after a hard cap so chronically pressured
-# machines still run it.
-        _INDEX_POLL_MS = 3000
-        _INDEX_MAX_WAIT_MS = 45000  # start anyway after this, pressure or not
-
-        def _start_indexing_when_calm(waited_ms: int = 0):
-            try:
-                from src.core.stability_engine import get_stability_engine
-                _under_pressure = get_stability_engine().should_defer()
-            except Exception:
-                _under_pressure = False  # can't tell → don't block indexing
-            if _under_pressure and waited_ms < _INDEX_MAX_WAIT_MS:
-                QTimer.singleShot(
-                    _INDEX_POLL_MS,
-                    lambda: _start_indexing_when_calm(waited_ms + _INDEX_POLL_MS),
-                )
-                return
-            log.info(f"[SemanticSearch] Starting background indexing "
-                     f"(waited {waited_ms}ms for calm, under_pressure={_under_pressure})")
-            # The import pulls in numpy, which took ~2s on the GUI thread.
-            def _start():
-                try:
-                    from src.core.semantic_search import start_background_indexing, set_indexing_progress_callback
-                    set_indexing_progress_callback(self._on_semantic_indexing_progress)
-                    start_background_indexing(folder_path)
-                except Exception as e:
-                    log.debug(f"[SemanticSearch] Background indexing trigger skipped: {e}")
-            threading.Thread(target=_start, daemon=True, name="semantic-start").start()
-        # Initial 4s settle before the first pressure check.
-        QTimer.singleShot(4000, lambda: _start_indexing_when_calm(4000))
-    
-    def _on_semantic_indexing_progress(self, status: str, files_indexed: int = 0, total_files: int = 0):
-        """Callback for semantic search background indexing progress."""
-        from PyQt6.QtCore import QMetaObject, Qt
-        # Must update UI from main thread
-        if status == 'indexing':
-            QMetaObject.invokeMethod(
-                self, "_show_semantic_indexing_status",
-                Qt.ConnectionType.QueuedConnection,
-            )
-        elif status == 'done':
-            QMetaObject.invokeMethod(
-                self, "_hide_semantic_indexing_status",
-                Qt.ConnectionType.QueuedConnection,
-            )
-    
-    @pyqtSlot()
-    def _show_semantic_indexing_status(self):
-        """Show semantic indexing status in chat panel."""
-        if hasattr(self, '_ai_chat') and hasattr(self._ai_chat, 'show_semantic_indexing_status'):
-            self._ai_chat.show_semantic_indexing_status()
-    
-    @pyqtSlot()
-    def _hide_semantic_indexing_status(self):
-        """Hide semantic indexing status in chat panel."""
-        if hasattr(self, '_ai_chat') and hasattr(self._ai_chat, 'hide_semantic_indexing_status'):
-            self._ai_chat.hide_semantic_indexing_status()
-    
     @pyqtSlot()
     def _on_project_context_ready(self):
         """Called on main thread when project indexing finishes."""
         from src.ai.project_context import get_project_context
         ctx = get_project_context(self._ai_agent._project_root)
         if ctx:
-            self._ai_chat.hide_indexing_status()
-            # Show ready indicator  
-            self._ai_chat.show_indexing_status(
-                f"✓ Indexed {ctx.source_file_count} files ({ctx.build_time_ms:.0f}ms)",
-                auto_hide=True
+            log.info(
+                f"[PROJECT_CONTEXT] Indexed {ctx.source_file_count} files "
+                f"in {ctx.build_time_ms:.0f}ms"
             )
 
     def _on_project_closed(self):
@@ -10020,7 +9950,6 @@ class CortexMainWindow(QMainWindow):
         
         # Clear AI agent context
         self._ai_agent.clear_active_file()
-        self._codebase_index = None
 
     def _check_and_activate_venv(self, project_path: str):
         """Check for and activate Python virtual environment."""
@@ -10303,15 +10232,12 @@ class CortexMainWindow(QMainWindow):
 
     @property
     def codebase_index(self):
-        """Get the codebase index, creating it if needed."""
-        if self._codebase_index is None:
-            if self._project_manager.root:
-                self._codebase_index = get_codebase_index(str(self._project_manager.root))
-                self._codebase_index.index_project()
-            else:
-                # No project open, return a dummy index?
-                raise RuntimeError("No project open for indexing")
-        return self._codebase_index
+        """The symbol index is gone: it wrote 18.7 MB per project for one plugin.
+
+        Kept as a property so plugin code that reads it fails softly (None)
+        instead of raising AttributeError.
+        """
+        return None
 
     def _show_about(self):
         _app_version = QApplication.instance().applicationVersion() or "2.8.6"

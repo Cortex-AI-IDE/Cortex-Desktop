@@ -4,9 +4,9 @@ Memory Semantic Search - Vector-based memory retrieval.
 Uses embeddings to find memories semantically similar to user queries,
 replacing the LLM-based selection with fast cosine similarity search.
 
-NOTE: This module is the project-memory-layer semantic search. For tool-level
-semantic search, see src/core/semantic_search.py. This module adds
-caching, index persistence, and the SemanticMemorySearcher high-level API.
+NOTE: This is the project-memory-layer search. The tool-level codebase search
+(src/core/semantic_search.py) was removed; this module adds caching, index
+persistence, and the SemanticMemorySearcher high-level API.
 """
 
 import os

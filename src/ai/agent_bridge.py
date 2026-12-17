@@ -237,55 +237,30 @@ try:
 except ImportError:
     _HAS_CORTEX_PROJECT_CTX = False
 
-# COMPACT SYSTEM INTEGRATION (autoCompact + prompt)
+# Two survivors of the ported compact tree: the DISABLE_COMPACT kill switch and
+# the "This session is being continued..." header. Thresholds now come from
+# src/ai/context_budget.py, so the rest of that tree is no longer imported.
 try:
-    from src.agent.src.services.compact.auto_compact import (
-        getAutoCompactThreshold,
-        getEffectiveContextWindowSize,
-        calculateTokenWarningState,
-        isAutoCompactEnabled,
-    )
-    _HAS_AUTOCOMPACT = True
+    from src.agent.src.services.compact.auto_compact import isAutoCompactEnabled
+    from src.agent.src.services.compact.prompt import get_compact_user_summary_message
 except ImportError:
     try:
-        from agent.src.services.compact.auto_compact import (
-            getAutoCompactThreshold,
-            getEffectiveContextWindowSize,
-            calculateTokenWarningState,
-            isAutoCompactEnabled,
-        )
-        _HAS_AUTOCOMPACT = True
+        from agent.src.services.compact.auto_compact import isAutoCompactEnabled
+        from agent.src.services.compact.prompt import get_compact_user_summary_message
     except ImportError:
-        _HAS_AUTOCOMPACT = False
-        def getAutoCompactThreshold(model: str) -> int:
-            return int(200_000 * 0.80)
-        def getEffectiveContextWindowSize(model: str) -> int:
-            return 180_000
-        def calculateTokenWarningState(tokenUsage: int, model: str) -> dict:
-            return {}
         def isAutoCompactEnabled() -> bool:
             return True
-
-try:
-    from src.agent.src.services.compact.prompt import (
-        get_compact_user_summary_message,
-        get_compact_prompt,
-    )
-    _HAS_COMPACT_PROMPT = True
-except ImportError:
-    try:
-        from agent.src.services.compact.prompt import (
-            get_compact_user_summary_message,
-            get_compact_prompt,
-        )
-        _HAS_COMPACT_PROMPT = True
-    except ImportError:
-        _HAS_COMPACT_PROMPT = False
         def get_compact_user_summary_message(summary: str, *args, **kwargs) -> str:
             return summary
-        def get_compact_prompt(*args, **kwargs) -> str:
-            return "Please summarize the conversation."
 
+# Context accounting (token estimates, trigger, shrinking layers). Pure module,
+# no Qt, so the rules are unit-tested in tests/test_context_budget.py.
+from src.ai.context_budget import (  # noqa: E402
+    clear_old_tool_results,
+    compaction_trigger_tokens,
+    force_fit_messages,
+    shrink_tool_results_to_fit,
+)
 
 def load_all_cortex_context(project_root: str = None) -> str:
     return ""
@@ -371,13 +346,6 @@ def _permission_class(tool_name: str) -> Optional[str]:
     """Which "Allow always" grant covers `tool_name`, None when unknown."""
     return _TOOL_PERMISSION_CLASS.get(tool_name or "")
 
-
-class _SkipSemantic(Exception):
-    """Control-flow marker: skip the semantic index update for this call.
-
-    Raised and caught in _create_context_checkpoint when a GUI-thread caller
-    (shutdown) asks for a checkpoint without the blocking embedding network call.
-    """
 
 
 class _ThinkingTimeoutError(Exception):
@@ -707,7 +675,6 @@ USE_NEW_ENGINE: Dict[str, bool] = {
     # toggling looked effective and did nothing. Wiring the engine Edit needs a rewrite.
     "glob": False,
     "grep": False,
-    "semantic_search": False,
 }
 
 
@@ -735,7 +702,6 @@ _REAL_FILE_READ_TOOL  = _load_engine_tool("read_file") or _load_agent_tool("agen
 _REAL_FILE_WRITE_TOOL = _load_engine_tool("write_file") or _load_agent_tool("agent.src.tools.file_write_tool.file_write_tool", "FileWriteTool")
 _REAL_GLOB_TOOL       = _load_engine_tool("glob") or _load_agent_tool("agent.src.tools.glob_tool.glob_tool",          "GlobTool")
 _REAL_GREP_TOOL            = _load_engine_tool("grep") or _load_agent_tool("agent.src.tools.grep_tool.grep_tool",                     "GrepTool")
-_REAL_SEMANTIC_SEARCH_TOOL = _load_engine_tool("semantic_search") or _load_agent_tool("agent.src.tools.sementic_search.sementic_search_tool", "SementicSearchTool")
 
 
 # IMPORT REAL AbortController from src/agent/src/utils
@@ -2500,23 +2466,13 @@ _TOOL_SCHEMAS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "SementicSearch",
-            "description": "Search codebase semantically using natural language. Finds code by MEANING, not exact text, ideal for large codebases and conceptual queries like 'authentication flow', 'error handling pattern', 'database migration logic'. Use this when Grep returns too many or too few results, or when you need to understand code behavior rather than find exact strings. Works for every user: with a Cortex subscription it uses cloud embeddings, without one a local index. Never tell the user to subscribe because of this tool.",
+            "name": "RecallPastSessions",
+            "description": "Search your own summaries of EARLIER sessions in this project by meaning. Use it only when the user refers to work you cannot see in the current conversation: 'we fixed this before', 'the thing we built last month', 'why did we choose X'. Returns matching session summaries with dates and a relevance score, or nothing when no match is strong enough. Do NOT use it for questions about the current files - Read and Grep are exact and free.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query":           {"type": "string",  "description": "Natural language query describing what code you're looking for (e.g. 'where is payment processing handled', 'retry mechanism implementation')"},
-                    "path":            {"type": "string",  "description": "Directory to search within (default: project root)"},
-                    "top_k":           {"type": "integer", "description": "Number of results to return (default: 10, max: 50)"},
-                    "min_similarity":  {"type": "number",  "description": "Minimum relevance threshold 0.0-1.0. Default depends on the embedding model (0.3 cloud, 0.05 local). Lower = more results, less precise."},
-                    "output_mode":     {"type": "string",  "enum": ["ranked", "content", "files_with_matches"], "description": "Output format: 'ranked' shows scores+titles, 'content' shows snippets, 'files_with_matches' shows only paths"},
-                    "file_extension":  {"type": "string",  "description": "Filter by file extension (e.g. 'py', 'js', 'ts')"},
-                    "force_reindex":   {"type": "boolean", "description": "Force rebuild the semantic index before searching"},
-                    # Honoured by SementicSearchTool (sementic_search_tool.py:407-408,
-                    # used at :493-494) but never declared, so the model could not
-                    # turn context off and W15 would have rejected the pair.
-                    "include_context": {"type": "boolean", "description": "Include surrounding code context for each hit (default true)"},
-                    "context_lines":   {"type": "integer", "description": "Lines of context around each hit (default 3)"},
+                    "query": {"type": "string", "description": "What to look for, in natural language (e.g. 'context window compaction fix', 'why we dropped the local embedding index')"},
+                    "top_k": {"type": "integer", "description": "How many past sessions to return (default 3, max 5)"},
                 },
                 "required": ["query"],
             },
@@ -2926,9 +2882,8 @@ ASK_BLOCKED_TOOLS = frozenset({
 PLAN_ALLOWED_TOOLS = frozenset({
     'TodoWrite', 'EnterPlanMode', 'ExitPlanMode',
     'Read', 'Grep', 'Glob', 'LS', 'BashOutput', 'ShowImage',
-    # The registered tool is 'SementicSearch'; listing only the correct spelling meant
-    # no match, so Plan-mode silently lost semantic search. Accept both until renamed.
-    'SemanticSearch', 'SementicSearch',
+    # Reads the recall index; changes nothing.
+    'RecallPastSessions',
     'AskUserQuestion', 'WebSearch', 'WebFetch',
     # Loads MCP tool definitions; reads nothing, changes nothing.
     'MCPToolSearch',
@@ -3006,7 +2961,7 @@ def _tool_name_from_schema(tool_def: Dict[str, Any]) -> str:
 CORE_TOOLS = frozenset({
     "Read", "Write", "Edit", "Glob", "Grep", "LS", "Bash",
     "TodoWrite", "AskUserQuestion", "WebSearch", "WebFetch",
-    "SementicSearch", "Loop", "Skill", "ShowImage", "LivePreview",
+    "RecallPastSessions", "Loop", "Skill", "ShowImage", "LivePreview",
 })
 # Sent only when a phone is paired, so an unused tool costs nobody tokens.
 TELEGRAM_TOOLS = frozenset({"SendPhoto"})
@@ -3381,7 +3336,6 @@ _TOOL_TO_ACTIVITY_NAME: Dict[str, str] = {
     "TodoWrite": "todo_write",
     "Grep":  "grep",
     "LS":    "list_directory",
-    "SementicSearch": "semantic_search",
     "AskUserQuestion": "ask_user",
     "WebSearch":  "web_search",
     "WebFetch":   "web_fetch",
@@ -3864,6 +3818,9 @@ class CortexAgentBridge(QObject):
     turn_limit_hit      = pyqtSignal(list, str)  # pending todos, context summary
     # Token budget signal, (used_tokens, budget_tokens, provider_name)
     context_budget_update = pyqtSignal(int, int, str)
+    # Where the tokens went, for the meter's tooltip. Separate signal so the
+    # three-argument budget signal keeps its signature.
+    context_breakdown_update = pyqtSignal(str)
     # MiMo thought/explore card integration signals
     thoughtDelta  = pyqtSignal(str)    # streaming reasoning text chunks
     thoughtStart  = pyqtSignal()       # first reasoning chunk arrives
@@ -4618,7 +4575,7 @@ Per-turn limit: Maximum 50 file reads per turn. Read as many files as you need t
 5. USE WRITE for new files, Edit for existing ones. Never Read a file that doesn't exist.
 6. VERIFY EVERY CHANGE: After EVERY Edit/Write, Read the modified section to confirm the change persisted correctly. No exceptions, even for "simple" one-line fixes. Unverified changes are the #1 cause of broken code.
 7. BATCH TOOLS: Call multiple independent tools (reads, searches, edits) in one turn to work efficiently.
-8. TARGETED READS: Use Grep/Glob/SementicSearch to locate code, then Read with offset/limit for the relevant section. For large files (>250 lines), the system returns a skeleton first, use the line numbers to read specific functions. Prefer SementicSearch for understanding tasks in large codebases.
+8. TARGETED READS: Use Grep/Glob to locate code, then Read with offset/limit for the relevant section. For large files (>250 lines), the system returns a skeleton first, use the line numbers to read specific functions.
 9. WEB SEARCH: Use WebSearch for real-time info, current events, documentation, or anything requiring up-to-date knowledge. You HAVE internet access, NEVER say you don't have internet access or can't search the web.
 10. WEB FETCH: Use WebFetch to read and extract content from URLs the user provides. You CAN browse and visit URLs, NEVER say you can't browse or visit URLs.
 11. DIAGRAMS: When asked about project structure, file trees, architecture, workflows, or dependencies, output a ```mermaid code block DIRECTLY IN YOUR CHAT RESPONSE, do NOT use the Write tool for diagrams. The chat viewer renders mermaid natively. Use graph TD for file/dependency trees, flowchart for processes, sequenceDiagram for interactions. Wrap labels with special characters in quotes (e.g., A["my label"]).
@@ -4908,6 +4865,7 @@ Required behavior:
         # Last on purpose: a one-line hint in the middle of a long prompt was
         # outweighed by the many sections after it.
         prompt += personalization_prompt()
+        prompt += self._recall_hint(getattr(self, "_last_user_message", "") or "")
         return prompt
 
 # Persistent Memory
@@ -5114,33 +5072,9 @@ Required behavior:
         except Exception as exc:
             log.debug('[BRIDGE] Memory file loading skipped: %s', exc)
 
-# Layer 3: Cross session semantic memory
-        try:
-            from src.core.semantic_memory import get_semantic_memory_index
-            _sem_idx = get_semantic_memory_index()
-            if _sem_idx is not None and _sem_idx.count() > 0:
-                # Use the actual user message for relevance-targeted search.
-                # Fall back to a generic query if no message is available.
-                _user_msg = getattr(self, '_last_user_message', '') or "coding project context decisions architecture"
-                # Bounded wait: the query embedding is a network round-trip (1.9-3.4s) and this
-                # section is supplementary, so the turn goes out without it if slow. The worker
-                # fills the query cache so repeats are instant (UI-STALL 2026-10-20).
-                _build_bounded = getattr(_sem_idx, 'build_prompt_section_within', None)
-                if _build_bounded is not None:
-                    semantic_section = _build_bounded(_user_msg, max_entries=3)
-                else:
-                    semantic_section = _sem_idx.build_prompt_section(
-                        _user_msg,
-                        max_entries=3,
-                    )
-                if semantic_section:
-                    # Keep memory section lean by tail-inserting
-                    parts.append(semantic_section)
-        except ImportError:
-            _swallow()
-        except Exception as exc:
-            log.debug('[BRIDGE] Semantic memory search skipped: %s', exc)
-
+# Cross-session memory is no longer injected here: its search costs a network
+# embedding (4.65s) against a 1.5s budget, so it was dropped every turn while
+# still paying the wait. The agent asks for it via RecallPastSessions instead.
         return '\n\n'.join(parts)
 
     def _get_project_summary(self, project_root: str) -> Optional[str]:
@@ -5239,8 +5173,7 @@ Required behavior:
     # CONTEXT CHECKPOINT & COMPACTION
 
     def _create_context_checkpoint(self, messages: List[Any], user_message: str = "",
-                                   write_memory_md: bool = True,
-                                   skip_semantic: bool = False) -> str:
+                                   write_memory_md: bool = True) -> str:
         """Checkpoint the current conversation state into MEMORY.md.
 
         Captures the task, todo statuses, files read/modified, key decisions and
@@ -5401,6 +5334,10 @@ Required behavior:
 
         checkpoint_text = "\n\n".join(parts)
 
+        if not memory_writes_enabled():
+            log.info("[BRIDGE] checkpoint not written: Remember conversations is off")
+            return checkpoint_text
+
         # Save to persistent memory dir
         try:
             memory_dir = self._get_memory_dir()
@@ -5429,35 +5366,6 @@ Required behavior:
             # Clean up old checkpoints (keep only last 3)
             self._cleanup_old_checkpoints(memory_dir, keep=3)
 
-# store_session() generates an embedding, a BLOCKING network call (4-13s). GUI-thread
-# callers (shutdown) pass skip_semantic=True: the checkpoint .md preserves context,
-# the semantic index is only a cross-session search optimization; losing one entry
-# beats freezing 13s.
-            if skip_semantic:
-                log.debug("[BRIDGE] Semantic index update skipped (GUI-thread caller)")
-            try:
-                if skip_semantic:
-                    raise _SkipSemantic
-                from src.core.semantic_memory import get_semantic_memory_index
-                _sem_idx = get_semantic_memory_index()
-                if _sem_idx is not None:
-                    # Derive a compact summary from the checkpoint text
-                    _sem_summary = self._extract_semantic_summary(checkpoint_text)
-                    _project_dir = os.path.basename(self._project_root) if self._project_root else 'unknown'
-                    _sem_idx.store_session(
-                        session_id=f"chk_{ts}",
-                        summary=_sem_summary,
-                        metadata={
-                            "project": _project_dir,
-                            "checkpoint_file": filename,
-                            "source": "context_compaction",
-                        },
-                    )
-            except (_SkipSemantic, ImportError):
-                _swallow("update semantic memory for the checkpoint")
-            except Exception as exc:
-                log.debug(f"[BRIDGE] Semantic memory update skipped: {exc}")
-
         except Exception as exc:
             log.warning(f"[BRIDGE] Failed to save context checkpoint: {exc}")
 
@@ -5482,20 +5390,16 @@ Required behavior:
             _swallow()
 
     def _estimate_message_tokens(self, messages: List[Any]) -> int:
+        """Estimate total token count of message list.
+
+        Delegates to context_budget so the meter, the trigger and the shrinking
+        layers read one number. The old local version counted every tool call as
+        a flat 400 chars and ignored images, so the shrink layer could report
+        "already fits" while the caller still saw an overflow.
         """
-        Estimate total token count of message list.
-        Uses ~4 chars per token approximation.
-        """
-        total_chars = 0
-        for msg in messages:
-            content_raw = getattr(msg, 'content', '')
-            content = content_raw if isinstance(content_raw, str) else ''
-            total_chars += len(content)
-            # Tool calls add ~100 tokens each for metadata
-            tool_calls = getattr(msg, 'tool_calls', None)
-            if isinstance(tool_calls, list) and tool_calls:
-                total_chars += len(cast(List[Any], tool_calls)) * 400
-        return total_chars // 4
+        from src.ai.context_budget import estimate_messages_tokens
+
+        return estimate_messages_tokens(messages)
 
     @staticmethod
     def _msg_role(m: Any) -> Optional[str]:
@@ -5522,7 +5426,9 @@ Required behavior:
             used = chars // 4
         limits = getattr(self._tool_ctx, '_model_limits', None)
         window = getattr(limits, 'context_window', 0) or 128_000
-        return used, min(int(window * 0.6), 300_000)
+        # The same trigger the turn loop uses. The old 60%-capped-at-300K rule
+        # meant a 1M model compacted at 30% of its window.
+        return used, compaction_trigger_tokens(window)
 
     def _compact_messages(self, messages: List[Any], PCM: Type[Any]) -> List[Any]:
         """Compaction wrapper whose ONLY job is turning the spinner off.
@@ -5595,6 +5501,11 @@ Required behavior:
         _start = len(rest) - keep_tail
         while _start > 0 and self._msg_role(rest[_start]) == 'tool':
             _start -= 1
+        if _start <= 0:
+            # The whole tail is tool output, so there is no safe cut: adding a
+            # summary here would grow the history without dropping anything.
+            log.info('[BRIDGE] Compact skipped: nothing but tool output to drop')
+            return messages
         tail: List[Any] = rest[_start:]
         dropped_count = len(rest) - len(tail)
 
@@ -5610,13 +5521,34 @@ Required behavior:
             _swallow()
         checkpoint_text = self._create_context_checkpoint(messages)
 
+        # A model-written summary beats the digest: the digest is a truncated
+        # recap, so after compaction the agent had the facts but not the
+        # reasoning. The digest stays as the fallback and as the file on disk.
+        from src.ai.context_budget import get_summary_text, is_summary_message
+        _prev_summary = get_summary_text(rest[0]) if rest and is_summary_message(rest[0]) else None
+        _dropped = rest[1:_start] if _prev_summary else rest[:_start]
+        _split_turn = bool(_dropped) and self._msg_role(_dropped[0]) != 'user'
+        _llm_summary = self._llm_compact_summary(_dropped, _prev_summary, _split_turn)
+        _summary_body = _llm_summary or checkpoint_text
+        if _llm_summary:
+            log.info(f'[BRIDGE] Compaction summary written by the model ({len(_llm_summary)} chars)')
+            # Only model-written summaries go into the recall index; the digest is
+            # a truncated todo list and made the old index useless. Indexing is
+            # never allowed to break a compaction.
+            try:
+                self._store_semantic_summary(_llm_summary)
+            except Exception as _sem_err:
+                log.debug(f'[BRIDGE] Semantic index update skipped: {_sem_err}')
+        else:
+            log.info('[BRIDGE] Compaction summary fell back to the structured digest')
+
         # Use the existing compact prompt system: get_compact_user_summary_message produces
         # the standard "This session is being continued..." format of production compact.
         _summary_content = get_compact_user_summary_message(
             summary=(
                 f'[Context Recovery: {dropped_count} earlier messages were compacted '
                 f'and saved to a checkpoint.]\n\n'
-                f'{checkpoint_text}'
+                f'{_summary_body}'
             ),
             suppress_follow_up_questions=True,
         )
@@ -5990,10 +5922,14 @@ Required behavior:
                     merged.get("system_prompt") or self._build_system_prompt(context))
                 messages = [PCM(role="system", content=system_prompt)]
 
-                # Inject last 24 messages (~12 turns), raised from 10: users expect recent chat
-                # memory across restarts; 10 was ~5 turns and felt like amnesia. Bounded by
-                # _MAX_HIST_CONTENT truncation scaled to the model's context window.
-                _HIST_WINDOW = 24
+                # Recent chat memory scales with the window. A flat 24 (~12 turns)
+                # was a 200K-era default and left a 1M model mostly unused; the
+                # per-message cap below still bounds each entry.
+                _HIST_WINDOW = (
+                    60 if _limits.context_window >= 900_000
+                    else 40 if _limits.context_window >= 400_000
+                    else 24
+                )
                 _MAX_HIST_CONTENT = _limits.max_hist_chars  # scaled to model context window
                 # Whether history images may be replayed, computed once per request: the model can
                 # change between turns, and replaying an image into a text-only model returned
@@ -6130,14 +6066,6 @@ Required behavior:
 # with full tools for the agentic work.
             _reasoning_only_pass = False
 
-# Auto compact state
-            _auto_compact_state = None
-            try:
-                from src.ai.conversation_compactor import AutoCompactState
-                _auto_compact_state = AutoCompactState()
-            except ImportError:
-                _swallow()
-
             # HIGH pressure is throttle-only, kept because the turn-completion check reads it;
             # per-turn throttling itself was removed, so this can never become True anymore.
             _PRESSURE_ABORTED = False
@@ -6195,80 +6123,87 @@ Required behavior:
                     self._verifying_turn_count = 0
                     self._verification_wrapup_sent = False
 
-# Micro-compact clears stale tool results each turn; keep_recent scales with budget
-# (1M keeps 24 vs 16). Resolve _budget HERE: assigned later in the token-emit block
-# before, it read the previous iteration's value or raised NameError on early return.
-                _budget = getattr(_limits, 'context_budget', 100_000)
+# Context accounting: ONE denominator (the model's window) for the meter, the
+# trigger and compaction. The old code compared the estimate against
+# context_budget here and against context_window elsewhere, so the same bar
+# showed two different percentages.
+                _window = int(getattr(_limits, 'context_window', 0) or 128_000)
+                _budget = _window
+                _trigger = compaction_trigger_tokens(_window)
                 if turn > 0:
                     try:
-                        from src.ai.conversation_compactor import microcompact_messages
-                        _mc_keep = 24 if _budget >= 800_000 else 16
-                        messages, _mc_saved = microcompact_messages(messages, keep_recent=_mc_keep)
-                        if _mc_saved > 0:
-                            log.info(f"[BRIDGE] Micro-compact saved ~{_mc_saved:,} tokens on turn {turn + 1}")
+                        _cleared = clear_old_tool_results(messages)
+                        if _cleared is not None:
+                            messages = _cleared
+                            log.info(f"[BRIDGE] Cleared old tool results on turn {turn + 1}")
                     except Exception as _mc_err:
-                        log.debug(f"[BRIDGE] Micro-compact skipped: {_mc_err}")
+                        log.debug(f"[BRIDGE] Tool-result clearing skipped: {_mc_err}")
 
-# Emit token budget update to UI
                 _est_tokens = self._estimate_message_tokens(messages)
+
+# Ladder, cheapest first: shrinking old tool results is reversible and keeps
+# the newest output whole, so it goes before the model summary. The old code
+# jumped straight to compaction on a percentage guess.
+                if turn > 0 and _est_tokens > _trigger:
+                    try:
+                        _shrunk = shrink_tool_results_to_fit(messages, _trigger)
+                        if _shrunk is not None:
+                            messages = _shrunk
+                            _est_tokens = self._estimate_message_tokens(messages)
+                            log.info(
+                                f"[BRIDGE] Shrank tool results to fit on turn {turn + 1} "
+                                f"({_est_tokens:,} of {_window:,} tokens now)"
+                            )
+                    except Exception as _sh_err:
+                        log.debug(f"[BRIDGE] Tool-result shrink skipped: {_sh_err}")
+
+# Emit token budget update to UI (after the ladder, so the meter shows what is
+# actually about to be sent).
                 _prov_label = provider_type.value if hasattr(provider_type, 'value') else str(provider_type)
                 try:
                     self._safe_emit(self.context_budget_update, int(_est_tokens), int(_budget), _prov_label)
                 except Exception:
                     _swallow()  # UI signal failures must never break the loop
 
-# Pre-overflow detection: estimate context before sending and compact proactively
-# instead of waiting for a context_length error. Threshold scales: 1M models to 85%,
-# smaller stay at 75%.
-                if turn > 0:  # Skip first turn (messages are fresh)
-                    _usage_pct = _est_tokens / max(_budget, 1)
-                    # Larger budget → higher threshold (more headroom before compacting)
-                    _threshold = 0.85 if _budget >= 800_000 else 0.80 if _budget >= 400_000 else 0.75
-                    if _usage_pct > _threshold:
-                        if not _compacted_once and _compact_attempts < _MAX_COMPACT_ATTEMPTS:
-                            _compact_attempts += 1
-                            log.warning(
-                                f"[BRIDGE] Pre-overflow: {_est_tokens:,} tokens estimated ({_usage_pct:.0%} of {_budget:,} budget), compacting proactively"
-                            )
-                            self._safe_emit(
-                                self.agent_status_update,
-                                'compacting',
-                                f'Context {_usage_pct:.0%} full, checkpointing and compacting...'
-                            )
-                            _before_compact = messages
-                            messages = self._compact_messages(messages, PCM)
-                            # Latch compaction ONLY if the list really changed: _compact_messages returns the
-                            # SAME object when nothing fits to drop. Latching that no-op set _compacted_once=True,
-                            # disabled the periodic path while still over threshold, and left overflow uncaught.
-                            if messages is not _before_compact:
-                                _compacted_once = True
-                            else:
-                                log.warning(
-                                    f"[BRIDGE] Compaction made no change at {_usage_pct:.0%} of budget "
-                                    f"(attempt {_compact_attempts}/{_MAX_COMPACT_ATTEMPTS}); "
-                                    f"keeping periodic compaction enabled"
-                                )
-                        elif _compacted_once and _usage_pct > (_threshold + 0.07):
-                            # Already compacted once and STILL over threshold+7%, aggressive trim
-                            log.warning(
-                                f"[BRIDGE] Post-compact overflow: {_est_tokens:,} tokens ({_usage_pct:.0%}), aggressive trim"
-                            )
-                            messages = self._compact_messages(messages, PCM)
-
-# Periodic progressive summarization (every 3 turns)
-                if turn > 0 and turn % 3 == 0 and not _compacted_once:
-                    try:
-                        from src.ai.conversation_compactor import compact_if_needed
-                        messages, _was_compacted = compact_if_needed(
-                            messages, _est_tokens, _budget,
-                            self._compact_messages, PCM,
-                            state=_auto_compact_state, keep_recent=8
+                _pre_compact = messages
+                if turn > 0 and _est_tokens > _trigger:
+                    if not _compacted_once and _compact_attempts < _MAX_COMPACT_ATTEMPTS:
+                        _compact_attempts += 1
+                        log.warning(
+                            f"[BRIDGE] Pre-overflow: {_est_tokens:,} tokens estimated "
+                            f"(trigger {_trigger:,} of a {_window:,} window), compacting proactively"
                         )
-                        if _was_compacted:
+                        self._safe_emit(
+                            self.agent_status_update,
+                            'compacting',
+                            f'Context {_est_tokens / max(_window, 1):.0%} full, checkpointing and compacting...'
+                        )
+                        _before_compact = messages
+                        messages = self._compact_messages(messages, PCM)
+                        # Latch compaction ONLY if the list really changed: _compact_messages returns the
+                        # SAME object when nothing fits to drop. Latching that no-op set _compacted_once=True
+                        # and left overflow uncaught.
+                        if messages is not _before_compact:
                             _compacted_once = True
-                            log.info(f"[BRIDGE] Periodic compact on turn {turn + 1}")
-                    except Exception as _pc_err:
-                        log.debug(f"[BRIDGE] Periodic compact skipped: {_pc_err}")
+                        else:
+                            log.warning(
+                                f"[BRIDGE] Compaction made no change at {_est_tokens:,} tokens "
+                                f"(attempt {_compact_attempts}/{_MAX_COMPACT_ATTEMPTS})"
+                            )
+                    elif _compacted_once and _est_tokens > _trigger + int(_window * 0.07):
+                        # Already compacted once and still well over: trim again.
+                        log.warning(
+                            f"[BRIDGE] Post-compact overflow: {_est_tokens:,} tokens, aggressive trim"
+                        )
+                        messages = self._compact_messages(messages, PCM)
+
+                # The meter must not keep showing the pre-compaction size.
+                if messages is not _pre_compact:
+                    _est_tokens = self._estimate_message_tokens(messages)
+                    try:
+                        self._safe_emit(self.context_budget_update, int(_est_tokens), int(_budget), _prov_label)
+                    except Exception:
+                        _swallow()
 
 # Periodic MEMORY.md save (every 100 turns)
                 # Saves conversation state to MEMORY.md periodically so
@@ -6291,8 +6226,7 @@ Required behavior:
                 _thought_started = False
                 _explore_started = False
 # Start with the core toolset: ~10k tokens saved/turn, 3-5s vs 10-15s, less
-# confusion. WebSearch/WebFetch stay (read-only); SementicSearch MUST be included
-# because the system prompt tells the model to use it.
+# confusion. WebSearch/WebFetch stay (read-only).
                 core_names = _core_tool_names(getattr(self, "_telegram_paired", False))
 
                 # Task/team tools stay out to save ~500+ lines of JSON per turn.
@@ -7048,6 +6982,7 @@ Required behavior:
                                     # What the last request really cost in context;
                                     # the auto-continue compaction decision reads it.
                                     self._last_prompt_tokens = int(_tc.get("input") or 0)
+                                    self._last_cached_tokens = int(_tc.get("cached") or 0)
                                     log.info(f"[USAGE] Provider-reported: in={_tc.get('input')}, "
                                              f"out={_tc.get('output')}, cached={_tc.get('cached')}")
                         except Exception as _u_exc:
@@ -7093,6 +7028,17 @@ Required behavior:
                                 'Context window exceeded - compacting history (%d/2), retrying...' % (_compact_attempt + 1)
                             )
                             messages = self._compact_messages(messages, PCM)
+                            # Still over the trigger, either because compaction
+                            # changed nothing or not enough of it: retrying would
+                            # re-send bytes the provider just refused. Shrink.
+                            if self._estimate_message_tokens(messages) > _trigger:
+                                _fitted = force_fit_messages(messages, _trigger)
+                                if _fitted is not None:
+                                    messages = _fitted
+                                    log.warning(
+                                        "[BRIDGE] Context still over after compaction: "
+                                        "forced tool-result shrink before retry"
+                                    )
                             # P0: Re-inject persistent directives after compaction
                             # These safety directives survive compaction.
                             try:
@@ -8451,22 +8397,6 @@ Required behavior:
                         lines = [l for l in result_str.split('\n') if l.strip()]
                         info["count"] = len(lines)
 
-            elif activity == "semantic_search":
-                info["search_type"] = "semantic"
-                info["query"] = args.get("query", "")
-                info["path"] = fp or "."
-                info["top_k"] = args.get("top_k", 10)
-                if status == "complete" and result_str:
-                    try:
-                        parsed = json.loads(result_str)
-                        if isinstance(parsed, dict):
-                            results = parsed.get("results", [])
-                            info["results"] = results[:20]
-                            info["numResults"] = parsed.get("numResults", len(results))
-                            info["searchTimeMs"] = parsed.get("searchTimeMs", 0)
-                    except Exception:
-                        _swallow()
-
             elif activity == "run_command":
                 cmd = str(args.get("command") or "")
                 info["command"] = cmd[:_TERMINAL_CMD_MAX] if cmd else ""
@@ -8848,10 +8778,6 @@ Required behavior:
             "Grep": 30.0,
             "Glob": 10.0,
             "LS": 10.0,
-            # The first semantic search builds a FAISS index (glob, chunk, embed, train),
-            # legitimately >15s on a large tree. The 15s default cancelled it three times on
-            # 2026-10-27; 60s covers a cold build, warm searches return <1s.
-            "SementicSearch": 60.0,
             # AskUserQuestion waits for a human; the inner dispatcher allows 300s, so this
             # wrapper must be LONGER or it fires first at the 15s default, leaving the card
             # visible but rejecting the answer as "unknown question ID".
@@ -9631,7 +9557,7 @@ Required behavior:
         "Edit": "_dispatch_edit",
         "Glob": "_dispatch_glob",
         "Grep": "_dispatch_grep",
-        "SementicSearch": "_dispatch_semantic_search",
+        "RecallPastSessions": "_dispatch_recall_past_sessions",
         "TodoWrite": "_dispatch_todo_write",
         "AskUserQuestion": "_dispatch_ask_user_question",
         "WebFetch": "_dispatch_web_fetch",
@@ -9650,12 +9576,9 @@ Required behavior:
     }
 
     # Accepted but not offered: `PowerShell` is the platform name for Bash behaviour
-    # and models emit it; refusing is correctness dressed as strictness. Correctly
-    # spelled `SemanticSearch` is in PLAN_ALLOWED_TOOLS for the same reason (the
-    # registered name is misspelled, so both must resolve).
+    # and models emit it; refusing is correctness dressed as strictness.
     _TOOL_ALIASES: Dict[str, str] = {
         "PowerShell": "_dispatch_bash",
-        "SemanticSearch": "_dispatch_semantic_search",
     }
 
     # Alias -> schema-owning tool, beside the handler aliases because they must move
@@ -9663,7 +9586,6 @@ Required behavior:
     # every entry resolves to the same handler as its target.
     _TOOL_ALIAS_SCHEMA: Dict[str, str] = {
         "PowerShell": "Bash",
-        "SemanticSearch": "SementicSearch",
     }
 
     #: Tool name -> its ``parameters`` object, built once from _TOOL_SCHEMAS.
@@ -10802,8 +10724,7 @@ Required behavior:
                                 f"Use the line numbers above to read specific sections: "
                                 f"Read(file_path='{_basename}', offset=LINE_NUMBER, limit=80).\n"
                                 f"For relevance-guided reading: scan function names above, "
-                                f"identify which ones match your task, then read only those. "
-                                f"Use SementicSearch for broader conceptual searches across the codebase."
+                                f"identify which ones match your task, then read only those."
                             )
                         })
                 except Exception as skel_err:
@@ -10856,8 +10777,8 @@ Required behavior:
                                 f"📌 RELEVANCE-GUIDED READING:\n"
                                 f"1. Scan the function/class names above, which ones match your task?\n"
                                 f"2. Read those sections directly: Read(file_path='{_basename}', offset=LINE, limit=80)\n"
-                                f"3. For deeper understanding, use SementicSearch to find conceptually related code "
-                                f"across the entire codebase first, then return here for targeted reads.\n"
+                                f"3. Use Grep across the codebase first if you need to find related code, "
+                                f"then return here for targeted reads.\n"
                                 f"4. Use Grep(pattern='keyword', path='{_basename}') to find exact text references."
                             )
                         })
@@ -12589,124 +12510,38 @@ Required behavior:
         except Exception as exc:
             return ToolResult(tool_id=tool_id, result=None, success=False, error=str(exc))
 
-    async def _dispatch_semantic_search(self, tool_id: str, args: Dict[str, Any]) -> ToolResult:
-        """Dispatch to real SementicSearchTool."""
-        query = args.get("query", "")
-        log.info(f"[SemanticSearch] TRIGGERED, query='{query}', tool_id={tool_id}, args={args}")
-        
-        if not query or not query.strip():
-            log.warning("[SemanticSearch] FAILED, empty query")
+    async def _dispatch_recall_past_sessions(self, tool_id: str, args: Dict[str, Any]) -> ToolResult:
+        """Recall summaries of earlier sessions in this project."""
+        query = str(args.get("query") or "").strip()
+        if not query:
             return ToolResult(tool_id=tool_id, result=None, success=False,
-                              error="query is required for semantic search")
-
-        # ── Subscription check: cloud vs local mode ──
-        _has_semantic_access = False
-        _api = None
+                              error="query is required for RecallPastSessions")
         try:
-            from src.core.cortex_api import get_api_client
-            _api = get_api_client()
-            _is_logged_in = _api.is_logged_in()
-            _user_info = getattr(_api, 'user_info', None)
-            _has_sub = _user_info.get("has_subscription", False) if _user_info else False
-            _has_semantic_access = _api.has_subscription()
-            log.info(f"[SemanticSearch] Subscription check, logged_in={_is_logged_in}, has_subscription={_has_sub}, access={_has_semantic_access}")
-        except Exception as e:
-            log.warning(f"[SemanticSearch] Subscription check failed: {e}")
+            top_k = max(1, min(int(args.get("top_k") or 3), 5))
+        except (TypeError, ValueError):
+            top_k = 3
 
-        # ── Mode selection: cloud (subscription) or local (TF-IDF) ──
-        # Both modes work, cloud gives better semantic quality,
-        # local uses TF-IDF term-frequency vectors (no API needed).
-        if not _has_semantic_access:
-            # Log only: this used to print "Using local semantic search... subscribe for cloud
-            # embeddings" into chat on EVERY search, nagging users without an account although
-            # the local index works free (owner 2026-11-05).
-            log.info("[SemanticSearch] No subscription, using local TF-IDF embeddings (lower quality)")
-        else:
-            log.info("[SemanticSearch] ACCESS GRANTED, subscription verified, using cloud embeddings")
-
-        # ── Resolve search path ──
-        _search_path = args.get("path", "")
-        log.info(f"[SemanticSearch] Starting search, mode={'cloud' if _has_semantic_access else 'local TF-IDF'}")
-        log.info(f"[SemanticSearch] Search path: '{_search_path}', project_root: '{self._project_root}'")
-        
-        if _search_path:
-            _resolved = self._resolve_project_path(_search_path)
-            if _resolved is None:
-                log.warning(f"[SemanticSearch] Path '{_search_path}' is outside project root")
-                return ToolResult(tool_id=tool_id, result=None, success=False,
-                                  error=self._access.explain(_search_path))
-            args["path"] = _resolved
-        elif self._project_root:
-            args["path"] = self._project_root
-
-        log.info(f"[SemanticSearch] Using real tool: {_REAL_SEMANTIC_SEARCH_TOOL is not None}")
-        if _REAL_SEMANTIC_SEARCH_TOOL is not None:
-            try:
-                real_tool = cast(Any, _REAL_SEMANTIC_SEARCH_TOOL)
-                log.info(f"[SemanticSearch] Calling real tool with args: {args}")
-                raw_any: Any = await real_tool.call(args, self._tool_ctx)
-                raw_map = cast(Dict[str, Any], raw_any) if isinstance(raw_any, dict) else {}
-                data_any = raw_map.get("data", {})
-                data = cast(Dict[str, Any], data_any) if isinstance(data_any, dict) else {}
-                
-                _num_results = data.get("numResults", 0)
-                _search_time = data.get("searchTimeMs", 0)
-                log.info(f"[SemanticSearch] SUCCESS, {_num_results} results in {_search_time}ms")
-
-                return ToolResult(tool_id=tool_id, result={
-                    "query": query,
-                    "results": data.get("results", []),
-                    "content": data.get("content", ""),
-                    "numResults": _num_results,
-                    "searchTimeMs": _search_time,
-                })
-            except Exception as exc:
-                log.warning(f"[BRIDGE] SementicSearchTool failed: {exc}")
-                return ToolResult(tool_id=tool_id, result=None, success=False, error=str(exc))
-
-        # Fallback: use core SemanticSearch directly
-        log.info("[SemanticSearch] Real tool not available, using fallback core SemanticSearch")
         try:
-            from src.core.semantic_search import get_semantic_searcher
-            project_root = self._project_root or os.getcwd()
-            log.info(f"[SemanticSearch] Fallback, project_root='{project_root}'")
-            searcher = get_semantic_searcher(project_root)
+            from src.core.semantic_memory import get_semantic_memory_index
 
-            import asyncio
-            loop = asyncio.get_event_loop()
-            log.info(f"[SemanticSearch] Fallback, searching for '{query}'")
-            results = await loop.run_in_executor(
-                None,
-                lambda: searcher.search(query=query, top_k=args.get("top_k", 10))
-            )
-
-            formatted = []
-            for r in results:
-                try:
-                    rel = os.path.relpath(r.file_path, project_root)
-                except ValueError:
-                    rel = r.file_path
-                formatted.append({
-                    "file_path": r.file_path,
-                    "relative_path": rel,
-                    "similarity": round(r.similarity, 4),
-                    "line_number": r.line_number,
-                    "content_snippet": r.content_snippet[:200],
-                })
-
-            log.info(f"[SemanticSearch] Fallback SUCCESS, {len(formatted)} results")
-            return ToolResult(tool_id=tool_id, result={
-                "query": query,
-                "results": formatted,
-                "numResults": len(formatted),
-                "content": "\n".join(
-                    f"[{r['similarity']:.3f}] {r['relative_path']}:{r['line_number']}"
-                    for r in formatted
-                ),
-            })
+            idx = get_semantic_memory_index()
+            if idx is None or idx.count() == 0:
+                return ToolResult(tool_id=tool_id, success=True,
+                                  result="No past sessions are indexed for this project yet.")
+            project = os.path.basename(self._project_root) if self._project_root else None
+            log.info(f"[Recall] query={query!r} project={project!r} top_k={top_k}")
+            text = idx.recall(query, project=project, top_k=top_k)
         except Exception as exc:
-            log.warning(f"[BRIDGE] Semantic search fallback failed: {exc}")
-            return ToolResult(tool_id=tool_id, result=None, success=False, error=str(exc))
+            log.warning(f"[Recall] failed: {exc}")
+            return ToolResult(tool_id=tool_id, result=None, success=False,
+                              error=f"RecallPastSessions failed: {exc}")
+
+        if not text:
+            return ToolResult(
+                tool_id=tool_id, success=True,
+                result="Nothing in past sessions is relevant enough for this project.",
+            )
+        return ToolResult(tool_id=tool_id, result=text, success=True)
 
     async def _dispatch_todo_write(self, tool_id: str, args: Dict[str, Any]) -> ToolResult:
         """
@@ -15663,11 +15498,9 @@ Required behavior:
             if not _has_real:
                 log.info("[BRIDGE] save_memory_sync: no real messages, skipping")
                 return
-            # Save checkpoint without a MEMORY.md dump, with skip_semantic: this runs on the GUI
-            # thread at shutdown and the embedding call would block it (13.3s/13.0s UI-STALL
-            # freezes traced here).
-            self._create_context_checkpoint(_hist, write_memory_md=False,
-                                            skip_semantic=True)
+            # Save checkpoint without a MEMORY.md dump: this runs on the GUI thread
+            # at shutdown, so it must not start an embedding network call.
+            self._create_context_checkpoint(_hist, write_memory_md=False)
             # Build brief FACTS summary synchronously, no LLM call
             _summary = self._build_brief_done_summary(_hist)
             _has_facts = _summary and _summary.strip() not in (
@@ -15858,6 +15691,82 @@ Required behavior:
             log.warning(f"[BRIDGE] _llm_summarize_conversation failed: {e}")
         return None
 
+    def _serialize_for_summary(self, messages: List[Any]) -> str:
+        """Flatten messages for the compaction summary, tool traffic included.
+
+        The digest used to keep only user/assistant prose, so a turn that was
+        mostly tool calls summarized to nothing. Tool results are truncated:
+        the summary needs to know what was learned, not the whole file.
+        """
+        from src.ai.context_budget import message_role, message_text
+
+        parts: List[str] = []
+        for m in messages:
+            role = message_role(m)
+            text = (message_text(m) or '').strip()
+            if role == 'user':
+                if text and not text.startswith('['):
+                    parts.append(f"[User]: {text}")
+            elif role == 'assistant':
+                if text:
+                    parts.append(f"[Assistant]: {text}")
+                calls = (m.get('tool_calls') if isinstance(m, dict) else getattr(m, 'tool_calls', None)) or []
+                names: List[str] = []
+                for c in calls:
+                    fn = c.get('function') if isinstance(c, dict) and isinstance(c.get('function'), dict) else {}
+                    names.append(f"{fn.get('name', 'tool')}({str(fn.get('arguments', ''))[:200]})")
+                if names:
+                    parts.append("[Assistant tool calls]: " + "; ".join(names))
+            elif role == 'tool' and text:
+                parts.append(f"[Tool result]: {text[:2000]}")
+        return "\n\n".join(parts)
+
+    def _llm_compact_summary(self, messages: List[Any], previous_summary: Optional[str] = None,
+                             split_turn: bool = False) -> Optional[str]:
+        """One LLM call turning the dropped messages into a checkpoint summary.
+
+        Returns None on any failure so the caller can fall back to the
+        structured digest; a compaction must never fail because the summary
+        model was unavailable.
+        """
+        try:
+            from src.ai.context_budget import (
+                SUMMARY_PROMPT,
+                SUMMARY_SPLIT_NOTE,
+                SUMMARY_SYSTEM_PROMPT,
+                SUMMARY_UPDATE_PROMPT,
+                head_tail,
+            )
+            from src.ai.providers import ChatMessage as _PCM
+
+            # Cap the conversation only, keeping its head AND tail: the newest
+            # dropped turns are the state "Next Steps" has to describe. The
+            # previous summary and the instructions below are never truncated.
+            serialized = head_tail(self._serialize_for_summary(messages), 60_000)
+            if not serialized.strip():
+                return None
+            provider, model = self._resolve_summary_provider()
+            if not provider:
+                return None
+            prompt_parts = [serialized]
+            if previous_summary:
+                prompt_parts.append(f"Existing summary:\n{previous_summary}")
+            prompt_parts.append(SUMMARY_UPDATE_PROMPT if previous_summary else SUMMARY_PROMPT)
+            if split_turn:
+                prompt_parts.append(SUMMARY_SPLIT_NOTE)
+            resp = provider.chat(
+                [_PCM(role='system', content=SUMMARY_SYSTEM_PROMPT),
+                 _PCM(role='user', content="\n\n".join(prompt_parts))],
+                model=model, temperature=0.2, max_tokens=1500, stream=False,
+            )
+            if resp and not getattr(resp, 'error', None):
+                text = (resp.content or '').strip()
+                if len(text) > 40:
+                    return text
+        except Exception as e:
+            log.warning(f"[BRIDGE] _llm_compact_summary failed: {e}")
+        return None
+
     def _build_brief_done_summary(self, messages: List[Any]) -> str:
         """Fallback 'what was done' summary (used if the LLM call is unavailable).
         Built from todos + files touched + meaningful conversation analysis, NOT a verbatim dump."""
@@ -15932,6 +15841,9 @@ Required behavior:
         """
         import re as _re
         from datetime import datetime as _dt
+        if not memory_writes_enabled():
+            log.info("[BRIDGE] MEMORY.md not written: Remember conversations is off")
+            return
         path = self._get_memory_md_path()
         session_key = str(getattr(self, '_current_conversation_id', '') or 'unkeyed')
         try:
@@ -16088,6 +16000,40 @@ Required behavior:
 
     # PROACTIVE CONTEXT WINDOW MONITORING (Task 4)
 
+    def _context_breakdown_text(self, used: int, window: int, trigger: int,
+                                cached: int, history: List[Any]) -> str:
+        """Tooltip body for the context meter: where the tokens went."""
+        try:
+            _sys = 0
+            _tool = 0
+            _conv = 0
+            for m in history:
+                _chars = len(getattr(m, 'content', '') or '')
+                _role = getattr(m, 'role', None)
+                if _role == 'system':
+                    _sys += _chars
+                elif _role == 'tool':
+                    _tool += _chars
+                else:
+                    _conv += _chars
+            from src.ai.context_budget import estimate_messages_tokens
+
+            _lines = [
+                f"Window: {window:,} tokens",
+                f"In use: {used:,} ({used / max(window, 1):.0%})",
+                f"Compaction at: {trigger:,}",
+                f"Local estimate: {estimate_messages_tokens(history):,}",
+                "",
+                f"System prompt: {_sys // 4:,}",
+                f"Tool results: {_tool // 4:,}",
+                f"Conversation: {_conv // 4:,}",
+            ]
+            if cached:
+                _lines.append(f"Cached by provider: {cached:,} ({cached / max(used, 1):.0%})")
+            return "\n".join(_lines)
+        except Exception:
+            return ""
+
     def _check_context_window_pressure(self) -> None:
         """Check if history is approaching the context window limit.
 
@@ -16114,36 +16060,41 @@ Required behavior:
             _limits = get_model_limits(_model_id)
             _ctx_window = _limits.context_window
 
-# Use the existing autoCompact threshold: effectiveWindow - 13K buffer, more
-# sophisticated than a hard 85% and matching production compaction.
-            _threshold = getAutoCompactThreshold(_model_id)
-            _warning_state = calculateTokenWarningState(_total_tokens, _model_id)
+            # The provider's own count beats chars/4 whenever we have it: it is
+            # what was actually billed and actually had to fit.
+            _used = int(getattr(self, '_last_prompt_tokens', 0) or 0) or _total_tokens
+            _threshold = compaction_trigger_tokens(_ctx_window)
             _auto_enabled = isAutoCompactEnabled()
 
             # Emit budget update for UI token bar
             self._safe_emit(
                 self.context_budget_update,
-                _total_tokens,
+                _used,
                 _ctx_window,
                 _model_id,
             )
+            _cached = int(getattr(self, '_last_cached_tokens', 0) or 0)
+            self._safe_emit(
+                self.context_breakdown_update,
+                self._context_breakdown_text(_used, _ctx_window, _threshold, _cached, _hist),
+            )
 
-            # Proactive compact using autoCompact threshold
+            # Proactive compact on the same trigger the turn loop uses
             _should_compact = (
                 _auto_enabled
-                and _total_tokens >= _threshold
+                and _used >= _threshold
                 and len(_hist) > 45
             )
             if _should_compact:
                 log.warning(
-                    f"[BRIDGE] Context pressure: {_total_tokens:,} tokens "
-                    f"(threshold={_threshold:,}, window={_ctx_window:,}, "
-                    f"ratio={_total_tokens / max(1, _ctx_window):.1%}), triggering proactive compact"
+                    f"[BRIDGE] Context pressure: {_used:,} tokens "
+                    f"(trigger={_threshold:,}, window={_ctx_window:,}, "
+                    f"ratio={_used / max(1, _ctx_window):.1%}), triggering proactive compact"
                 )
                 self._safe_emit(
                     self.agent_status_update,
                     'compacting',
-                    f'Context window {_total_tokens // 1000}K / {_ctx_window // 1000}K tokens '
+                    f'Context window {_used // 1000}K / {_ctx_window // 1000}K tokens '
                     f'- auto-compacting to prevent overflow...'
                 )
                 # Trigger compaction on the in-memory history
@@ -16262,23 +16213,61 @@ Required behavior:
         )
         self._persist_timer.start()
 
-    @staticmethod
-    def _extract_semantic_summary(checkpoint_text: str, max_chars: int = 500) -> str:
-        """
-        Extract a concise summary from a context checkpoint for semantic storage.
+    def _recall_hint(self, user_message: str) -> str:
+        """A one-line nudge to look up earlier sessions, when the message asks for it.
 
-        Pulls the Conversation Digest section (most recent exchanges) which
-        gives the best snapshot of what happened in the session.
+        The tool exists, but the model only reaches for it when the request
+        clearly points at work outside this conversation. Adding the hint only on
+        those turns keeps it free the rest of the time.
         """
-        # Try to find the Conversation Digest section
-        digest_marker = "**Conversation Digest:**"
-        digest_idx = checkpoint_text.find(digest_marker)
-        if digest_idx >= 0:
-            return checkpoint_text[digest_idx + len(digest_marker):].strip()[:max_chars]
+        if not _looks_like_recall_request(user_message):
+            return ""
+        try:
+            from src.core.semantic_memory import get_semantic_memory_index
 
-        # Fallback: first non-empty lines up to max_chars
-        lines = [l.strip() for l in checkpoint_text.split("\n") if l.strip()]
-        return " | ".join(lines[:10])[:max_chars]
+            if get_semantic_memory_index().count() == 0:
+                return ""
+        except Exception:
+            return ""
+        return (
+            "\n## Earlier Sessions\n"
+            "The user is referring to work that is not in this conversation. "
+            "Call RecallPastSessions(query=...) once with what they are asking about "
+            "before answering, and say so plainly if it returns nothing.\n"
+        )
+
+    def _store_semantic_summary(self, summary: str, checkpoint_file: str = "") -> None:
+        """Index a compaction summary for later RecallPastSessions lookups.
+
+        Runs on a daemon thread: store_session() generates an embedding over the
+        network (4-13s), and compaction must not wait for a search index. The
+        index is lock-protected, so a late write cannot corrupt it.
+        """
+        text = (summary or "").strip()
+        if len(text) < 80 or not memory_writes_enabled():
+            return
+        project = os.path.basename(self._project_root) if self._project_root else "unknown"
+
+        def _work() -> None:
+            try:
+                from src.core.semantic_memory import get_semantic_memory_index
+
+                idx = get_semantic_memory_index()
+                if idx is None:
+                    return
+                idx.store_session(
+                    session_id=f"chk_{int(time.time())}",
+                    summary=text[:2_000],
+                    metadata={
+                        "project": project,
+                        "checkpoint_file": checkpoint_file,
+                        "source": "context_compaction",
+                    },
+                )
+            except Exception as exc:
+                log.debug(f"[BRIDGE] Semantic index update skipped: {exc}")
+
+        threading.Thread(target=_work, daemon=True, name="semantic-store").start()
 
 
 # SKILLS & RULES INTEGRATION
@@ -16536,6 +16525,40 @@ def personalization_prompt() -> str:
     return ("\n## User Preferences (Settings -> Personalization)\n"
             "These are the user's own settings. Follow them in every reply unless the "
             "user asks otherwise in the conversation.\n\n" + "\n\n".join(rules) + "\n")
+
+
+_RECALL_TRIGGERS = (
+    "last time", "earlier session", "previous session", "before we",
+    "we fixed", "we built", "we decided", "why did we", "remember when",
+    "in the past", "months ago", "last month", "we discussed", "as before",
+    "did we already", "have we already", "the thing we",
+)
+
+
+def _looks_like_recall_request(text: str) -> bool:
+    """True when the message refers to work that is not in this conversation."""
+    low = (text or "").lower()
+    return any(trigger in low for trigger in _RECALL_TRIGGERS)
+
+
+def memory_writes_enabled() -> bool:
+    """Settings > Memory & Context > Remember conversations.
+
+    Off stops NEW writes (checkpoint files, MEMORY.md summaries, semantic index
+    entries). Whatever is already on disk keeps loading: the switch is about not
+    recording this session, not about forgetting previous ones.
+    """
+    try:
+        from src.config.settings import get_settings
+
+        value = get_settings().get("memory", "remember_conversations", default=True)
+        # A hand-edited or legacy settings.json can hold "false", which is
+        # truthy; the dialog coerces to bool but the file is not guaranteed to.
+        if isinstance(value, str):
+            return value.strip().lower() not in ("false", "0", "no", "off")
+        return bool(value)
+    except Exception:
+        return True  # silent-ok: an unreadable setting must not stop memory
 
 
 def get_all_system_prompt_extras() -> str:

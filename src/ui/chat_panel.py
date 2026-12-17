@@ -5115,7 +5115,6 @@ def make_body(streaming: bool = False) -> QTextBrowser:
 
 _PANEL_CHROME_TEXTS = (
     "↑ Scroll up to load older messages",
-    "🔍 Indexing codebase for semantic search...",
 )
 
 
@@ -10224,6 +10223,7 @@ class ChatPanel(QWidget):
         sig.question.connect(self.on_question)
         sig.todos.connect(self.on_todos)
         sig.token_budget.connect(self.on_token_budget)
+        sig.context_breakdown.connect(self.on_context_breakdown_update)
         sig.status.connect(self.on_status)
         sig.turn_limit_hit.connect(self.on_turn_limit_hit)
 
@@ -14392,6 +14392,10 @@ class ChatPanel(QWidget):
         """Update the token budget bar with real-time usage data."""
         self.context_bar.update_budget(used, budget, provider)
 
+    def on_context_breakdown_update(self, text: str):
+        """Where the context tokens went, shown in the meter's tooltip."""
+        self.context_bar.set_breakdown(text)
+
 # helpers
     def show_subscription_notice(self, feature: str, desc: str):
         """Drop a subscription-required card into the chat.
@@ -15898,11 +15902,10 @@ class ChatPanel(QWidget):
                 elif isinstance(w, (ThoughtsBlock, MermaidDiagramCard, MermaidStreamingCard)):
                     continue  # skip non-message widgets (thinking, diagrams)
                 elif isinstance(w, QLabel):
-                    # Panel chrome is not conversation: the scroll-up hint and
-                    # the indexing status were saved as "system" messages,
-                    # one more hint per session (9 in one chat by 2026-10-11).
+                    # Panel chrome is not conversation: the scroll-up hint was
+                    # saved as a "system" message, one more per session
+                    # (9 in one chat by 2026-10-11).
                     if (w is getattr(self, '_load_more_label', None)
-                            or w is getattr(self, '_semantic_index_label', None)
                             or _is_panel_chrome_text(w.text())):
                         continue
                     text = w.text()
@@ -16959,58 +16962,6 @@ class ChatPanel(QWidget):
 
     def clear_project_info(self):
         pass
-
-    def show_indexing_status(self, text: str = "Indexing...", auto_hide: bool = False):
-        pass
-
-    def hide_indexing_status(self):
-        pass
-
-    def show_semantic_indexing_status(self):
-        """Show a subtle 'Semantic search indexing...' indicator in the chat."""
-        # The label lives in self.col; clearing/rebuilding deletes the C++ object while
-        # the Python wrapper survives. Touching it raises RuntimeError ('wrapped C/C++
-        # object ... deleted'). Drop the stale wrapper so it gets recreated below.
-        if hasattr(self, '_semantic_index_label') and _sip_isdeleted(self._semantic_index_label):
-            del self._semantic_index_label
-        if not hasattr(self, '_semantic_index_label'):
-            _T = T
-            self._semantic_index_label = QLabel("  🔍 Indexing codebase for semantic search...")
-            self._semantic_index_label.setStyleSheet(
-                f"color:{_T['mono_muted']};font-size:11px;padding:2px 8px;"
-                f"background:{_T['bg']};border:1px solid {_T['border']};border-radius:4px;"
-            )
-            self._semantic_index_label.setFixedHeight(24)
-        # Show in the status area at bottom of chat
-        if hasattr(self, 'col') and self._semantic_index_label not in [self.col.itemAt(i).widget() for i in range(self.col.count()) if self.col.itemAt(i).widget()]:
-            # Insert before the stretch at the bottom
-            count = self.col.count()
-            if count > 0:
-                last_item = self.col.itemAt(count - 1)
-                if last_item and last_item.spacerItem():
-                    self.col.insertWidget(count - 1, self._semantic_index_label)
-                else:
-                    self.col.addWidget(self._semantic_index_label)
-            else:
-                self.col.addWidget(self._semantic_index_label)
-        if hasattr(self, '_semantic_index_label'):
-            self._semantic_index_label.show()
-
-    def hide_semantic_indexing_status(self):
-        """Hide the semantic indexing status indicator."""
-        lbl = getattr(self, '_semantic_index_label', None)
-        if lbl is None:
-            return
-        if _sip_isdeleted(lbl):
-            # C++ object already destroyed with the chat column, just drop
-            # the stale Python wrapper instead of crashing on .hide().
-            del self._semantic_index_label
-            return
-        try:
-            lbl.hide()
-            self.col.removeWidget(lbl)
-        except (RuntimeError, Exception):
-            _swallow("remove the semantic indexing status label")
 
     def set_input_text(self, text: str):
         self.input_area.input.setText(text)

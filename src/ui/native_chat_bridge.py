@@ -119,6 +119,7 @@ class NativeChatBridge(QObject):
         b.user_question_requested.connect(self._on_user_question)
         b.todos_updated.connect(self._on_todos_updated)
         b.context_budget_update.connect(self._on_context_budget)
+        b.context_breakdown_update.connect(self._on_context_breakdown)
         b.agent_status_update.connect(self._on_agent_status)
         b.turn_limit_hit.connect(self._on_turn_limit_hit)
         if hasattr(b, 'request_started'):
@@ -485,6 +486,9 @@ class NativeChatBridge(QObject):
     def _on_context_budget(self, used: int, budget: int, provider: str):
         self.signals.token_budget.emit(used, budget, provider)
 
+    def _on_context_breakdown(self, text: str):
+        self.signals.context_breakdown.emit(text)
+
     def _on_agent_status(self, status_type: str, message: str):
         self.signals.status.emit(status_type, message)
 
@@ -515,7 +519,7 @@ class NativeChatBridge(QObject):
                         fname = path.split('\\')[-1].split('/')[-1]
                         return f'"{pattern}" in {fname}'
                     return pattern
-                # Show query for search tools (WebSearch, SemanticSearch)
+                # Show query for search tools (WebSearch, RecallPastSessions)
                 if 'query' in data and data['query']:
                     return str(data['query'])
                 # Show URL for WebFetch

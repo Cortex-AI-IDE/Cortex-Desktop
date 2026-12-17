@@ -128,7 +128,7 @@ class FileReadRecord:
 @dataclass
 class SearchRecord:
     """Tracks when a search was performed and what was searched."""
-    tool_name: str                       # "Grep", "SemanticSearch", etc.
+    tool_name: str                       # "Grep", "Glob", etc.
     query: str                           # Search query/pattern
     file_path: Optional[str] = None      # File searched in (if scoped)
     timestamp: float = field(default_factory=time.time)
@@ -318,7 +318,7 @@ class AgentSafetyGuard:
     LARGE_FILE_THRESHOLD = 500  # lines, files above this need search before edit
 
     def register_search(self, tool_name: str, query: str, file_path: Optional[str] = None) -> None:
-        """Register that a search was performed. Call after Grep/SemanticSearch."""
+        """Register that a search was performed. Call after Grep/Glob."""
         self._state.searches_done.append(SearchRecord(
             tool_name=tool_name,
             query=query,
@@ -381,8 +381,7 @@ class AgentSafetyGuard:
             return (
                 f"SEARCH REQUIRED: You're editing a large file ({os.path.basename(file_path)}). "
                 f"Before editing, you MUST search for the function/variable names first to understand "
-                f"their purpose and callers. Use Grep(pattern='{terms_str}') or "
-                f"SementicSearch(query='{terms_str}') before editing."
+                f"their purpose and callers. Use Grep(pattern='{terms_str}') before editing."
             )
 
         return None
@@ -570,8 +569,8 @@ class AgentSafetyGuard:
                 if os.path.exists(abs_path):
                     self.register_file_read(abs_path)
 
-        # P5: Register searches (Grep, SemanticSearch, Glob)
-        if tool_name in ("Grep", "SemanticSearch", "Glob"):
+        # P5: Register searches (Grep, Glob)
+        if tool_name in ("Grep", "Glob"):
             query = ""
             file_path = None
             if isinstance(args, dict):

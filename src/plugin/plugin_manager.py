@@ -49,9 +49,7 @@ class PluginAPI:
 
     @property
     def codebase_index(self):
-        """Get the codebase index for the current project."""
-        if hasattr(self._ide, 'codebase_index'):
-            return self._ide.codebase_index
+        """Always None: the symbol index was removed from the app."""
         return None
         
     def register_command(self, name: str, callback, shortcut: str = None):

@@ -71,14 +71,12 @@ TOOL_ALLOWLISTS: Dict[AgentType, Set[str]] = {
         "FileRead",            # Read project files
         "ListDir",             # Browse directory structure
         "GrepTool",            # Search for patterns
-        "SemanticSearch",      # Search codebase semantically
     },
     AgentType.RESEARCH_WORKER: {
         "FileRead",            # Read files
         "ListDir",             # Browse directory
         "GrepTool",            # Search patterns
         "Bash",                # Run read-only commands
-        "SemanticSearch",      # Semantic search
     },
     AgentType.IMPLEMENTATION_WORKER: {
         "FileRead",            # Read files
@@ -116,7 +114,6 @@ def get_tools_description_for_agent(agent_type: AgentType) -> str:
         "GitCommit": "Commit changes to git",
         "GrepTool": "Search code with regex patterns",
         "ListDir": "List directory contents",
-        "SemanticSearch": "Search codebase semantically",
         "VisionAnalyze": "Analyze images (OCR, object detection, description)",
         "MemoryStore": "Store data in session memory",
     }

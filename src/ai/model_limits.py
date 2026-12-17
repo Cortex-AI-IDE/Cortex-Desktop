@@ -203,6 +203,48 @@ _DEFAULT_LIMITS = ModelLimits(
     max_output_tokens=8_192,
 )
 
+# User cap from Settings > Memory & Context
+
+def _user_context_window_cap() -> int:
+    """Token cap from Settings > Memory & Context.
+
+    Falls back to DEFAULT_CONTEXT_WINDOW (400K), so a fresh install and a
+    damaged settings file both behave like the dropdown's default instead of
+    silently using the whole model window.
+    """
+    try:
+        from src.ai.context_budget import (
+            DEFAULT_CONTEXT_WINDOW,
+            parse_context_window_setting,
+            snap_context_window,
+        )
+        from src.config.settings import get_settings
+
+        chosen = snap_context_window(
+            parse_context_window_setting(get_settings().get("ai", "context_window"))
+        )
+        return chosen or DEFAULT_CONTEXT_WINDOW
+    except Exception:
+        return DEFAULT_CONTEXT_WINDOW  # silent-ok: never break limit lookup
+
+
+def _apply_user_cap(limits: ModelLimits) -> ModelLimits:
+    """Never budget more than the user's chosen window.
+
+    The choice is a ceiling, not an override: a 128K choice on a 1M model
+    budgets 128K, and a 1M choice on a 128K model still budgets 128K. The output
+    cap comes down with it, or context_budget collapses to its floor.
+    """
+    cap = _user_context_window_cap()
+    if not cap or cap >= limits.context_window:
+        return limits
+    return ModelLimits(
+        model_id=limits.model_id,
+        context_window=cap,
+        max_output_tokens=min(limits.max_output_tokens, max(1_024, cap // 4)),
+    )
+
+
 # Public API
 
 def get_model_limits(model_id: str) -> ModelLimits:
@@ -215,7 +257,7 @@ def get_model_limits(model_id: str) -> ModelLimits:
     name suffix, so direct-API and OpenRouter routing share the same budgets.
     """
     if not model_id:
-        return _DEFAULT_LIMITS
+        return _apply_user_cap(_DEFAULT_LIMITS)
 
     # Server-published models carry admin-set limits that win over these tables
     # (which can't know later models); otherwise a new model ran on the generic
@@ -224,28 +266,28 @@ def get_model_limits(model_id: str) -> ModelLimits:
         from src.ai.remote_models import get_remote_limits
         remote = get_remote_limits(model_id)
         if remote:
-            return ModelLimits(
+            return _apply_user_cap(ModelLimits(
                 model_id=model_id,
                 context_window=int(remote["context_window"]),
                 max_output_tokens=int(remote["max_output_tokens"]),
-            )
+            ))
     except Exception:
         pass  # silent-ok: never let the remote layer break limit resolution
 
     needle = model_id.lower()
     for pattern, ctx_window, max_out in _REGISTRY:
         if pattern in needle:
-            return ModelLimits(
+            return _apply_user_cap(ModelLimits(
                 model_id=model_id,
                 context_window=ctx_window,
                 max_output_tokens=max_out,
-            )
+            ))
 
-    return ModelLimits(
+    return _apply_user_cap(ModelLimits(
         model_id=model_id,
         context_window=_DEFAULT_LIMITS.context_window,
         max_output_tokens=_DEFAULT_LIMITS.max_output_tokens,
-    )
+    ))
 
 # Dynamic output cap escalation, auto-raises caps during auto-continue
 

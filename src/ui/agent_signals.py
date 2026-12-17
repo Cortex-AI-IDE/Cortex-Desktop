@@ -40,6 +40,7 @@ class AgentSignals(QObject):
     question       = pyqtSignal(str, str, str, list, str)
     todos          = pyqtSignal(list, str)
     token_budget   = pyqtSignal(int, int, str)
+    context_breakdown = pyqtSignal(str)  # where the context tokens went (tooltip)
     status         = pyqtSignal(str, str)
     turn_limit_hit = pyqtSignal(list, str)
     loop_debug     = pyqtSignal(object)  # loop result dict when loop terminates (verified/halt)

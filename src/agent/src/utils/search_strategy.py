@@ -27,7 +27,6 @@ an architecture refactor may need 15. Calibrate before you search.
 |-------|-------------|-------------|
 | Discovery | GlobTool | "What files exist?", "What's the project structure?" |
 | Pattern search | GrepTool | "Where is X used?", "Find function/class definitions" |
-| Semantic search | SementicSearchTool | "Find related code", "Find code that does X" (natural language) |
 | Deep read | FileReadTool | "Read the full implementation", "Understand this module" |
 
 ### 3. Search execution
@@ -39,19 +38,17 @@ an architecture refactor may need 15. Calibrate before you search.
 
 **For medium tasks, targeted search:**
 1. 1-2 GrepTool searches with specific patterns (function name, class name, error message)
-2. 1 SementicSearchTool query if the task involves "find related code"
-3. Read 3-4 key files: the target + its direct dependencies + any test files
-4. Fix with confidence.
+2. Read 3-4 key files: the target + its direct dependencies + any test files
+3. Fix with confidence.
 
 **For complex tasks, deep search:**
 1. GlobTool to map the relevant directory structure
 2. 3-5 GrepTool searches with varied patterns
-3. 1-2 SementicSearchTool queries for semantic relationships
-4. Read 5-10 files: main logic + dependencies + tests + config
-5. Understand the full picture before touching anything.
+3. Read 5-10 files: main logic + dependencies + tests + config
+4. Understand the full picture before touching anything.
 
 **For unknown/vague tasks, progressive discovery:**
-1. Start with 1 SementicSearchTool or GrepTool query based on keywords
+1. Start with 1 GrepTool query based on the most likely keyword
 2. Read whatever comes back
 3. If results are insufficient -> expand search with new patterns learned from step 2
 4. Repeat until you have enough context.
@@ -80,18 +77,17 @@ and context window, the same tokens needed for your actual edits.
 
 ### 6. Efficiency rules
 
-- Use SementicSearchTool for natural-language queries ("code that handles user login")
 - Use GrepTool for exact patterns ("def authenticate", "class.*Error")
 - Use GlobTool for file discovery ("**/*test*.py")
 - Read offset/limit for large files, don't read the whole 5000-line file when you need lines 200-300
 - If you already have the file in context from a previous read, DON'T re-read it
 - Batch multiple independent reads in one turn
-- Use SementicSearchTool BEFORE grep when you don't know the exact symbol name
+- When you don't know the exact symbol name, grep for the concept's likely words, then read
 
 ## Remember
 
 - Match search depth to task complexity, don't bring a mountain of context to a pebble of a problem
-- Semantic search is your best tool for "find related code", use it instead of guessing grep patterns
+- Grep is exact and instant; reach for it before reading whole files
 - STOP when you have enough, more searches != better fixes
 - Every read burns context tokens, spend them wisely
 """

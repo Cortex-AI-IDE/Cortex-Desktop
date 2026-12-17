@@ -28,20 +28,18 @@ _SEARCH_CACHE: "OrderedDict[Tuple[str, int], List[Tuple[SemanticMemoryEntry, flo
 _SEARCH_CACHE_LOCK = threading.Lock()
 _SEARCH_CACHE_MAX = 32
 
-# How long a prompt may wait for the optional "Relevant Past Sessions"
-# section before it goes out without it. The section is supplementary
-# context; a slow embedding server must not hold up the turn.
-PROMPT_SECTION_BUDGET_S = 1.5
+
+def _cache_key(query: str, top_k: int, project: Optional[str],
+               min_score: float) -> Tuple[str, int, str, float]:
+    """Stable key for a query plus its filters: case and whitespace are not
+    significant, but a different project or floor is a different question."""
+    return (" ".join(query.lower().split())[:400], top_k, project or "", round(float(min_score), 3))
 
 
-def _cache_key(query: str, top_k: int) -> Tuple[str, int]:
-    """Stable key for a query: case and whitespace are not significant."""
-    return (" ".join(query.lower().split())[:400], top_k)
-
-
-def _cache_get(query: str, top_k: int) -> Optional[List[Tuple["SemanticMemoryEntry", float]]]:
+def _cache_get(query: str, top_k: int, project: Optional[str],
+               min_score: float) -> Optional[List[Tuple["SemanticMemoryEntry", float]]]:
     """Cached results for this query, or None. Moves it to the fresh end."""
-    key = _cache_key(query, top_k)
+    key = _cache_key(query, top_k, project, min_score)
     with _SEARCH_CACHE_LOCK:
         hit = _SEARCH_CACHE.get(key)
         if hit is not None:
@@ -49,10 +47,10 @@ def _cache_get(query: str, top_k: int) -> Optional[List[Tuple["SemanticMemoryEnt
         return hit
 
 
-def _cache_put(query: str, top_k: int,
+def _cache_put(query: str, top_k: int, project: Optional[str], min_score: float,
                results: List[Tuple["SemanticMemoryEntry", float]]) -> None:
     """Store results, dropping the least recently used beyond the cap."""
-    key = _cache_key(query, top_k)
+    key = _cache_key(query, top_k, project, min_score)
     with _SEARCH_CACHE_LOCK:
         _SEARCH_CACHE[key] = results
         _SEARCH_CACHE.move_to_end(key)
@@ -90,7 +88,11 @@ except ImportError:
 
 # Semantic memory index
 
-DEFAULT_MEMORY_DIR = Path.cwd() / ".cortex" / "semantic_memory" if (Path.cwd() / ".cortex").is_dir() else Path.home() / ".cortex" / "semantic_memory"
+# One index for the whole machine, keyed by the project tag on each entry.
+# This used to follow the working directory, so the same user ended up with two
+# half-full indexes (one per launch folder) and recall only saw whichever
+# happened to exist when the app started.
+DEFAULT_MEMORY_DIR = Path.home() / ".cortex" / "semantic_memory"
 MAX_ENTRIES = 100  # hard limit — oldest entries are pruned first
 MAX_SESSION_SUMMARY_CHARS = 2000
 INJECT_TOP_N = 3  # how many results to inject into the prompt
@@ -178,17 +180,21 @@ class SemanticMemoryIndex:
         self,
         query: str,
         top_k: int = INJECT_TOP_N,
+        project: Optional[str] = None,
+        min_score: float = 0.0,
     ) -> List[Tuple[SemanticMemoryEntry, float]]:
         """
         Semantic search over stored memory entries.
 
-        Returns up to *top_k* (entry, similarity_score) tuples sorted by
-        descending similarity.  Returns empty list on failure or empty index.
+        *project* keeps one project's memories out of another's turn, and
+        *min_score* drops weak matches instead of injecting them. Returns up to
+        *top_k* (entry, similarity_score) tuples sorted by descending
+        similarity, or an empty list on failure or an empty index.
         """
         if not self._entries:
             return []
 
-        cached = _cache_get(query, top_k)
+        cached = _cache_get(query, top_k, project, min_score)
         if cached is not None:
             log.debug("[SEMANTIC] cache hit for q=%r", query[:60])
             return cached
@@ -205,10 +211,14 @@ class SemanticMemoryIndex:
 
         query_vec = result.embedding
 
-        # Score every entry
+        # Score every entry that belongs to this project and clears the floor
         scored: List[Tuple[str, float]] = []
         for eid, entry in self._entries.items():
+            if project and (entry.metadata or {}).get("project") != project:
+                continue
             sim = self._cosine_similarity(query_vec, entry.embedding)
+            if sim < min_score:
+                continue
             scored.append((eid, sim))
 
         scored.sort(key=lambda x: x[1], reverse=True)
@@ -220,82 +230,38 @@ class SemanticMemoryIndex:
             if entry is not None:
                 results.append((entry, sim))
 
-        log.info(f"[SEMANTIC] search(q={query!r}) → {len(results)} results")
-        _cache_put(query, top_k, results)
+        log.info(
+            f"[SEMANTIC] search(q={query!r}, project={project!r}, "
+            f"min={min_score:.2f}) → {len(results)} results"
+        )
+        _cache_put(query, top_k, project, min_score, results)
         return results
 
-    def build_prompt_section(self, user_message: str, max_entries: int = INJECT_TOP_N) -> str:
-        """
-        Build a '## Relevant Past Sessions' section for the system prompt.
+    def recall(self, query: str, project: Optional[str] = None,
+               top_k: int = INJECT_TOP_N, min_score: float = 0.55) -> str:
+        """Readable recall for the agent's RecallPastSessions tool.
 
-        Called from ``_load_memory_section`` in the agent bridge.
-        Returns an empty string when there are no results or embedding fails.
+        Returns "" when nothing clears the floor, so the tool can say "nothing
+        relevant" instead of handing the model a weak match.
         """
-        if not self._entries:
-            return ""
-
         try:
-            results = self.search(user_message, top_k=max_entries)
+            results = self.search(query, top_k=top_k, project=project, min_score=min_score)
         except Exception as exc:
-            log.warning(f"[SEMANTIC] build_prompt_section search failed: {exc}")
+            log.warning(f"[SEMANTIC] recall failed: {exc}")
             return ""
-
         if not results:
             return ""
 
-        lines = [
-            "## Relevant Past Sessions",
-            "",
-            "The following entries are semantically similar to the current context.",
-            "They may contain useful patterns, decisions, or problem-solving approaches",
-            "from previous sessions.",
-            "",
-        ]
-
+        lines = []
         for entry, score in results:
             when = time.strftime("%Y-%m-%d %H:%M", time.localtime(entry.timestamp))
-            score_pct = round(score * 100, 1)
-            lines.append(f"### Session {entry.session_id} ({when}) — relevance: {score_pct}%")
+            lines.append(f"### {when} — relevance {round(score * 100, 1)}%")
             if entry.metadata.get("project"):
                 lines.append(f"Project: {entry.metadata['project']}")
             lines.append("")
             lines.append(entry.summary)
             lines.append("")
-
         return "\n".join(lines)
-
-    def build_prompt_section_within(
-        self,
-        user_message: str,
-        max_entries: int = INJECT_TOP_N,
-        budget_s: float = PROMPT_SECTION_BUDGET_S,
-    ) -> str:
-        """The prompt section, or "" when the search outlasts *budget_s*.
-
-        The query embedding is a network round-trip (1.9-3.4 s measured), paid
-        on the GUI thread while the system prompt was assembled, which stalled
-        the first message of a session. This section is supplementary, so the
-        turn goes out without it and the worker fills the query cache; the next
-        prompt repeating this text gets the section with no wait.
-        """
-        if not self._entries:
-            return ""
-
-        box: List[str] = []
-
-        def _work() -> None:
-            try:
-                box.append(self.build_prompt_section(user_message, max_entries=max_entries))
-            except Exception as exc:
-                log.debug("[SEMANTIC] budgeted section failed: %s", exc)
-
-        worker = threading.Thread(target=_work, daemon=True, name="semantic-section")
-        worker.start()
-        worker.join(max(0.0, float(budget_s)))
-        if worker.is_alive():
-            log.info("[SEMANTIC] section not ready within %.1fs, sending without it", budget_s)
-            return ""
-        return box[0] if box else ""
 
     def count(self) -> int:
         """Return the number of stored entries."""

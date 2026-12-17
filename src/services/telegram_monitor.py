@@ -633,7 +633,6 @@ _TOOL_LABELS = {
     "list_directory": "List",
     "web_search": "Web Search",
     "web_fetch": "Fetch",
-    "semantic_search": "Search",
     "edit_file": "Edit",
     "write_file": "Write",
     "run_command": "Bash",
@@ -641,7 +640,7 @@ _TOOL_LABELS = {
 # Tools whose detail is free text (a query or a pattern), not a file. A path
 # helper would mangle them: ``**/*.py`` reduced to ``*.py`` loses the point of
 # the glob, and a search phrase has no filename at all.
-_TEXT_DETAIL = frozenset({"web_search", "web_fetch", "semantic_search", "glob"})
+_TEXT_DETAIL = frozenset({"web_search", "web_fetch", "glob"})
 # File-changing activity names. "Read" and friends also arrive on
 # ``tool_activity``; counting them there would double every read, because the
 # explore signal already carries them.

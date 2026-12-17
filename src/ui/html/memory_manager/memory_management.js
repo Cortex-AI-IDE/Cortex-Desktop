@@ -419,7 +419,10 @@
            "jetbrains" while settings held "JetBrains Mono"). Older builds
            saved those slugs, so map them; otherwise keep the default. */
         const legacy = { jetbrains: "JetBrains Mono", cascadia: "Cascadia Code",
-                         fira: "Fira Code", consolas: "Consolas" };
+                         fira: "Fira Code", consolas: "Consolas",
+                         /* Context window dropped 32K and 200K. Python snaps
+                            these to 128K, so the box must show 128K too. */
+                         "32k": "128k", "200k": "128k" };
         const want = String(val);
         const opts = Array.from(el.options).map((o) => o.value);
         if (opts.includes(want)) el.value = want;

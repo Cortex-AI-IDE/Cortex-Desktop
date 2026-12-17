@@ -23,13 +23,13 @@ class ToolCircuitBreaker:
 
     Counts consecutive failures, limits total repetitive calls, auto-recovers
     when a disabled tool succeeds, and resets on expected errors (file-not-found
-    should not trip it). Search tools (Grep, Glob, SemanticSearch) get higher
+    should not trip it). Search tools (Grep, Glob) get higher
     limits for deep exploration.
     """
 
     # Search/exploration tools get much higher limits, deep codebase
     # exploration requires many searches. Allow unlimited searching.
-    _SEARCH_TOOLS = {"Grep", "Glob", "SemanticSearch", "SementicSearch", "Read"}
+    _SEARCH_TOOLS = {"Grep", "Glob", "Read"}
     _SEARCH_REPETITIVE_LIMIT = 500  # Effectively unlimited for exploration
     _SEARCH_FAIL_THRESHOLD = 8      # More forgiving on transient failures
 

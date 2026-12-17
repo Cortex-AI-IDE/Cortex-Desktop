@@ -199,20 +199,6 @@ class MemoryManagerBridge(QObject):
             # Without this the dialog never refreshes after a sign-in.
             log.debug(f"[MemoryManager] Could not register login callback: {exc}")
         
-        # Initialize semantic search
-        self._semantic_searcher = None
-        self._init_semantic_search()
-    
-    def _init_semantic_search(self):
-        """Initialize semantic search for current project."""
-        try:
-            from src.agent.src.project_memory.semantic_search import get_semantic_searcher
-            self._semantic_searcher = get_semantic_searcher(self._project_memory_dir)
-            log.info("[MemoryManager] Semantic search initialized")
-        except Exception as e:
-            log.warning(f"[MemoryManager] Semantic search unavailable: {e}")
-            self._semantic_searcher = None
-
     def _get_scope_dir(self, scope: str) -> str:
         return self._global_memory_dir if scope == "global" else self._project_memory_dir
 
@@ -712,6 +698,11 @@ scope: project
                         # silent-ok: as with the font push, the setting is saved
                         # and only the already-open editor misses the update.
                         pass
+                elif key == "ai.model":
+                    # resolve_model_id() prefers ai.model_id, so a default model
+                    # picked here was ignored once the chat panel had saved its
+                    # own pick. Write both, keeping them in step.
+                    self._settings.set("ai", "model_id", str(coerced))
                 elif key == "layout.sidebar_position":
                     self._apply_sidebar_position(str(coerced))
                 elif key == "layout.chat_position":

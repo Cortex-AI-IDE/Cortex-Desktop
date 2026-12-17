@@ -50,7 +50,6 @@ TOOL_ICON_MAP = {
     "grep":           ("search",         "tool_search"),
     "glob":           ("files",          "tool_search"),
     "search":         ("scan-search",    "tool_search"),
-    "codebase_search":("scan-search",    "tool_search"),
     "terminal":       ("terminal",       "tool_terminal"),
     "bash":           ("terminal",       "tool_terminal"),
     "command":        ("terminal",       "tool_terminal"),

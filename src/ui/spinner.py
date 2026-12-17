@@ -1064,101 +1064,6 @@ class MermaidSpinner(QWidget):
         p.end()
 
 
-# 15. NeuralSpinner, semantic search: vector space with
-#     converging dots + pulsing similarity connections
-class NeuralSpinner(_BaseSpinner):
-    """
-    Semantic search spinner, visualises vector similarity search.
-
-    A central 'query' dot pulses while 6 'vector' dots orbit at
-    different radii.  Each orbit cycle, the 3 closest vectors light
-    up with a connection line to the centre, representing cosine
-    similarity matches being found.
-    """
-    _N_DOTS = 6
-    _BASE_ORBIT_SPEED = 1.6   # radians/sec
-    _PULSE_SPEED = 2.8        # centre dot breathing
-
-    def __init__(self, size=14, color="#bc8cff", parent=None):
-        super().__init__(size, color, parent)
-        # Give each dot a unique orbit radius + phase offset
-        self._radii = [0.22 + 0.06 * i for i in range(self._N_DOTS)]
-        self._phases = [i * (2 * math.pi / self._N_DOTS) for i in range(self._N_DOTS)]
-        self._orbit_speeds = [self._BASE_ORBIT_SPEED * (0.8 + 0.15 * i)
-                              for i in range(self._N_DOTS)]
-
-    def paintEvent(self, e):
-        p = self._painter(e)
-        if p is None:
-            return
-        s = self._size
-        cx = cy = s / 2.0
-        t = self._t
-
-        # ── 1. Centre "query" dot, breathing pulse ──
-        pulse = 0.5 + 0.5 * math.sin(t * self._PULSE_SPEED * math.pi)
-        centre_r = s * (0.07 + 0.04 * pulse)
-        centre_alpha = 0.55 + 0.40 * pulse
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(self._c(centre_alpha))
-        p.drawEllipse(QPointF(cx, cy), centre_r, centre_r)
-
-        # Glow ring around centre
-        glow_r = centre_r * (1.8 + 0.5 * pulse)
-        p.setBrush(self._c(0.08 + 0.06 * pulse))
-        p.drawEllipse(QPointF(cx, cy), glow_r, glow_r)
-
-        # ── 2. Compute dot positions ──
-        dot_positions = []
-        for i in range(self._N_DOTS):
-            angle = self._phases[i] + t * self._orbit_speeds[i]
-            r = s * self._radii[i]
-            dx = cx + r * math.cos(angle)
-            dy = cy + r * math.sin(angle)
-            dot_positions.append((dx, dy, i))
-
-        # ── 3. Sort by distance to centre (closest = best match) ──
-        dot_positions.sort(key=lambda d: (d[0] - cx) ** 2 + (d[1] - cy) ** 2)
-
-        # ── 4. Draw connection lines to top-3 closest dots ──
-        # Cycle which 3 are "active" to show matching animation
-        cycle = (t * 0.6) % 1.0
-        # Shift the active window over time
-        offset = int(cycle * self._N_DOTS) % self._N_DOTS
-        active_indices = {(offset + j) % self._N_DOTS for j in range(3)}
-
-        for dx, dy, idx in dot_positions:
-            if idx in active_indices:
-                # Pulsing connection line
-                line_alpha = 0.15 + 0.25 * (0.5 + 0.5 * math.sin(t * 4.0 + idx))
-                pen = QPen(self._c(line_alpha), max(0.6, s * 0.04))
-                pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-                p.setPen(pen)
-                p.drawLine(QPointF(cx, cy), QPointF(dx, dy))
-
-        # ── 5. Draw orbit dots ──
-        p.setPen(Qt.PenStyle.NoPen)
-        for dx, dy, idx in dot_positions:
-            if idx in active_indices:
-                # Active match, bright, larger
-                dot_r = max(1.4, s * 0.10)
-                dot_alpha = 0.80 + 0.15 * math.sin(t * 3.0 + idx)
-            else:
-                # Inactive, dim, smaller
-                dot_r = max(1.0, s * 0.065)
-                dot_alpha = 0.20 + 0.10 * math.sin(t * 1.5 + idx)
-            p.setBrush(self._c(dot_alpha))
-            p.drawEllipse(QPointF(dx, dy), dot_r, dot_r)
-
-        # ── 6. Faint orbit rings ──
-        p.setPen(QPen(self._c(0.06), 0.5))
-        p.setBrush(Qt.BrushStyle.NoBrush)
-        for i in range(self._N_DOTS):
-            r = s * self._radii[i]
-            p.drawEllipse(QPointF(cx, cy), r, r)
-
-        p.end()
-
 
 # FACTORY
 _SPINNER_MAP = {
@@ -1174,9 +1079,6 @@ _SPINNER_MAP = {
     "grep":               (BarsSpinner,     "tool_search"),
     "glob":               (ScatterSpinner,  "tool_search"),
     "search":             (RadarSpinner,    "tool_search"),
-    "codebase_search":    (RadarSpinner,    "tool_search"),
-    "semantic_search":    (NeuralSpinner,   "tool_search"),
-    "sementicsearch":     (NeuralSpinner,   "tool_search"),
     "terminal":           (DotsSpinner,     "tool_terminal"),
     "bash":               (DotsSpinner,     "tool_terminal"),
     "command":            (DotsSpinner,     "tool_terminal"),
