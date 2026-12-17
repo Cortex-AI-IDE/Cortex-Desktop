@@ -241,11 +241,61 @@ pointing at it becomes stale, and the agent can drop that line.
 | Moving the legacy summary out of the index | `agent_bridge.py:15926` `_migrate_legacy_summary` |
 | Writing `session_summary.md` | `agent_bridge.py:15967` `_write_memory_summary` |
 | Writing compaction checkpoints | `agent_bridge.py:5235` `_create_context_checkpoint` |
-| Tests | `tests/test_memory_index.py`, `tests/test_memory_writer.py` |
+| Rule parsing and activation | `src/agent/src/skills/rules.py` (`Rule.is_active_for`, `parse_agents_md`) |
+| Which files feed the rule globs | `agent_bridge.py:4997` `_rules_context_files` |
+| Tests | `tests/test_memory_index.py`, `tests/test_memory_writer.py`, `tests/test_rule_activation.py` |
 
 ---
 
-## 8. Sources
+## 8. Rule activation
+
+Memories are one half; rules are the other. Rules live in `.cortex/rules/`
+(project) and `~/.cortex/` (global), and they are scoped the way Cursor and
+Claude Code scope theirs.
+
+Frontmatter:
+
+```yaml
+---
+name: ui-style
+globs: [src/ui/**/*.py]     # Cursor spelling; `paths:` (Claude) also accepted
+alwaysApply: false          # true = every request, whatever the globs say
+---
+- Keep footer widgets height-capped
+```
+
+How a rule is decided, in order:
+
+```
+1  enabled: false                       -> never
+2  @rule-name in the user message       -> always (manual mode)
+3  alwaysApply: true                    -> always
+4  no globs at all                      -> always (every rule that existed before)
+5  globs set                            -> only when a file in this turn matches
+```
+
+The files a glob is matched against are the open file plus the files read or
+edited in this turn, made project-relative (`src/ui/chat_panel.py`, not
+`C:\proj\src\ui\chat_panel.py`).
+
+Measured on this project:
+
+```
+.cortex/rules/AGENTS.md (no globs)     injected always            (unchanged)
+a rule scoped src/ui/**/*.py
+   active file src/ui/chat_panel.py    INJECTED
+   active file src/ai/agent_bridge.py  skipped
+   no file open                        skipped
+   user typed @ui-style                INJECTED
+```
+
+Not implemented: Cursor's "apply intelligently" mode, where the agent reads a
+rule's `description` and pulls the rule in when it decides it is relevant. That
+needs the model to request the rule mid-turn.
+
+---
+
+## 9. Sources
 
 - Claude Code memory documentation — CLAUDE.md vs auto memory, the index +
   topic-file layout, the 200-line / 25 KB cap, the four memory types, the

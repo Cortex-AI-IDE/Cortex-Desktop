@@ -4855,7 +4855,12 @@ Required behavior:
 
         # ── Inject rules + skills + project context ──
         try:
-            _extras = get_all_system_prompt_extras()
+            # Rule globs are matched against the files this turn touches, so a
+            # rule scoped to src/ui/** only appears when src/ui is in play.
+            _extras = get_all_system_prompt_extras(
+                self._rules_context_files(),
+                getattr(self, "_last_user_message", "") or "",
+            )
             if _extras:
                 prompt += "\n" + _extras + "\n"
         except Exception:
@@ -4993,6 +4998,36 @@ Required behavior:
         Falls back to the .cortex memory dir if there's no valid project root.
         """
         return os.path.join(self._get_memory_dir(), 'MEMORY.md')
+
+    def _rules_context_files(self) -> List[str]:
+        """Files whose rules apply right now: the open file and recent reads/edits.
+
+        Returned project-relative with forward slashes, because a rule glob like
+        `src/ui/**` only matches relative paths.
+        """
+        raw: List[str] = []
+        _active = getattr(self, '_active_file', None)
+        if _active:
+            raw.append(_active)
+        _ctx = getattr(self, '_tool_ctx', None)
+        for getter in ('get_recent_read_files', 'get_recent_modified_files'):
+            try:
+                raw.extend(getattr(_ctx, getter)(10) or [])
+            except Exception:
+                _swallow()
+        root = getattr(self, '_project_root', None)
+        out: List[str] = []
+        for path in raw:
+            if not path:
+                continue
+            try:
+                rel = os.path.relpath(path, root) if root else path
+            except ValueError:
+                rel = path
+            rel = str(rel).replace('\\', '/')
+            if rel not in out:
+                out.append(rel)
+        return out
 
     def _load_memory_section(self, memory_dir: str) -> str:
         """Build the memory prompt section injected into the system prompt.
@@ -16442,16 +16477,20 @@ def get_active_skills_prompt_block() -> str:
         return ""
 
 
-def get_active_rules_prompt_block() -> str:
-    """Get the system prompt injection for enabled rules.
+def get_active_rules_prompt_block(
+    active_files: Optional[List[str]] = None,
+    user_message: str = "",
+) -> str:
+    """Get the system prompt injection for the rules that apply right now.
 
-    Returns empty string if no rules enabled or RulesManager unavailable.
+    *active_files* filters glob-scoped rules; passing None keeps the old
+    behaviour of injecting every enabled rule. Returns "" when none apply.
     """
     if not _HAS_RULES:
         return ""
     try:
         rm = get_rules_manager()
-        return rm.get_system_prompt_injection()
+        return rm.get_system_prompt_injection(active_files, user_message)
     except Exception as e:
         log.warning(f"[BRIDGE] Failed to get rules prompt: {e}")
         return ""
@@ -16689,17 +16728,21 @@ def memory_writes_enabled() -> bool:
         return True  # silent-ok: an unreadable setting must not stop memory
 
 
-def get_all_system_prompt_extras() -> str:
+def get_all_system_prompt_extras(
+    active_files: Optional[List[str]] = None,
+    user_message: str = "",
+) -> str:
     """Get combined system prompt injections from skills + rules + project context.
 
-    Includes active skills, enabled rules (AGENTS.md), and .cortex/ project
-    context (rules.md, context.md, commands.md, memory.json, ignore.txt).
+    Includes active skills, the rules that apply to *active_files* (AGENTS.md),
+    and .cortex/ project context (rules.md, context.md, commands.md,
+    memory.json, ignore.txt).
     """
     parts: List[str] = []
     skills_block = get_active_skills_prompt_block()
     if skills_block:
         parts.append(skills_block)
-    rules_block = get_active_rules_prompt_block()
+    rules_block = get_active_rules_prompt_block(active_files, user_message)
     if rules_block:
         parts.append(rules_block)
     ctx_block = get_cortex_project_context_block()

@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import os
 import glob
+import fnmatch
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from pathlib import PurePosixPath
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,29 @@ class Rule:
     enabled: bool = True
     file_path: str = ""
     source: str = "AGENTS.md"
+    # Cursor writes `globs:`, Claude Code writes `paths:`; both mean the same.
+    globs: List[str] = field(default_factory=list)
+    always_apply: bool = False
+
+    def is_active_for(
+        self,
+        active_files: Optional[Sequence[str]] = None,
+        user_message: str = "",
+    ) -> bool:
+        """Always, by file glob, or by @mention - Cursor and Claude's model.
+
+        A rule with no globs stays always-active, so every rule written before
+        this existed keeps working unchanged.
+        """
+        if not self.enabled:
+            return False
+        if user_message and f"@{self.name}" in user_message:
+            return True
+        if self.always_apply:
+            return True
+        if not self.globs:
+            return True
+        return any(_matches_any(path, self.globs) for path in (active_files or []))
 
     def to_prompt_block(self) -> str:
         """Generate the prompt injection block for this rule."""
@@ -41,6 +66,28 @@ class Rule:
             f"{self.content}\n"
             f"</rule>\n"
         )
+
+
+def _matches_any(path: str, patterns: Sequence[str]) -> bool:
+    """Glob match that understands `**` and Windows separators.
+
+    `*.md` matches at any depth, the way Cursor describes "any single file name
+    segment"; `src/**/*.py` matches nested files under src/.
+    """
+    normalized = str(path).replace("\\", "/")
+    candidate = PurePosixPath(normalized)
+    for pattern in patterns:
+        if not pattern:
+            continue
+        try:
+            if candidate.full_match(pattern):
+                return True
+        except (AttributeError, ValueError):
+            # silent-ok: older Python without full_match falls through below
+            pass
+        if candidate.name and fnmatch.fnmatch(candidate.name, pattern):
+            return True
+    return False
 
 
 # AGENTS.md Parser
@@ -87,6 +134,9 @@ def parse_agents_md(file_path: str) -> List[Rule]:
                 tags=rule_data.get('tags', []),
                 enabled=rule_data.get('enabled', True),
                 file_path=file_path,
+                globs=_parse_globs(rule_data),
+                always_apply=bool(rule_data.get(
+                    'alwaysApply', rule_data.get('always_apply', False))),
             ))
         i += 1
 
@@ -125,6 +175,16 @@ def _parse_frontmatter_block(text: str) -> Optional[Dict[str, Any]]:
 
         result[key] = val
     return result if result else None
+
+
+def _parse_globs(rule_data: Dict[str, Any]) -> List[str]:
+    """Read `globs:` (Cursor) or `paths:` (Claude) as a list of patterns."""
+    raw = rule_data.get('globs', rule_data.get('paths', []))
+    if isinstance(raw, str):
+        return [part.strip() for part in raw.split(',') if part.strip()]
+    if isinstance(raw, (list, tuple)):
+        return [str(part).strip() for part in raw if str(part).strip()]
+    return []
 
 
 def determine_scope(file_path: str) -> str:
@@ -179,12 +239,21 @@ class RulesManager:
             reverse=True,
         )
 
-    def get_system_prompt_injection(self) -> str:
+    def get_system_prompt_injection(
+        self,
+        active_files: Optional[Sequence[str]] = None,
+        user_message: str = "",
+    ) -> str:
         """
-        Generate system prompt block from enabled rules.
-        Called when building the system prompt.
+        Generate system prompt block from the rules that apply right now.
+
+        Passing active_files filters by glob (and by @mention); passing nothing
+        keeps the old behaviour of injecting every enabled rule, so callers that
+        have no context are unaffected.
         """
         enabled = self.enabled_rules()
+        if active_files is not None:
+            enabled = [r for r in enabled if r.is_active_for(active_files, user_message)]
         if not enabled:
             return ""
 
