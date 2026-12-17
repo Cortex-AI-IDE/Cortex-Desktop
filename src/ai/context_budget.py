@@ -208,6 +208,44 @@ def compaction_trigger_tokens(
     return max(1_000, window - _reserve_for(window, reserve_tokens) - margin)
 
 
+# Share of the compaction trigger the conversation history may occupy. The rest
+# is headroom for the new user message and the tool output it produces.
+HISTORY_BUDGET_RATIO = 0.75
+
+
+def history_budget_tokens(context_window: int) -> int:
+    """How many tokens of history a window may carry into one request."""
+    return max(1_000, int(compaction_trigger_tokens(context_window) * HISTORY_BUDGET_RATIO))
+
+
+def select_restore_window(
+    messages: List[Any],
+    budget_tokens: int,
+    max_messages: int = 2_000,
+) -> Tuple[List[Any], int]:
+    """The newest messages that fit *budget_tokens*, and how many were left out.
+
+    Restore used to take a flat 25 messages, so a 550K-token conversation came
+    back as 7K and looked like the context had been wiped. The newest message is
+    always kept, even alone and oversized: it is what the user just said.
+    """
+    items = list(messages)
+    if not items:
+        return [], 0
+    kept: List[Any] = []
+    total = 0
+    for msg in reversed(items):
+        if len(kept) >= max_messages:
+            break
+        cost = estimate_message_tokens(msg)
+        if kept and total + cost > budget_tokens:
+            break
+        kept.append(msg)
+        total += cost
+    kept.reverse()
+    return kept, len(items) - len(kept)
+
+
 def should_compact(
     used_tokens: int,
     context_window: int,

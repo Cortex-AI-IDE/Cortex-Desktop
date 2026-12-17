@@ -255,12 +255,56 @@ except ImportError:
 
 # Context accounting (token estimates, trigger, shrinking layers). Pure module,
 # no Qt, so the rules are unit-tested in tests/test_context_budget.py.
+from src.ai.memory_index import (  # noqa: E402
+    INDEX_MAX_BYTES,
+    INDEX_MAX_LINES,
+    SESSION_SUMMARY_NAME,
+    cap_index,
+    is_memory_file,
+    read_session_summary,
+    select_memories,
+    split_summary_block,
+)
+
 from src.ai.context_budget import (  # noqa: E402
     clear_old_tool_results,
     compaction_trigger_tokens,
     force_fit_messages,
+    history_budget_tokens,
+    select_restore_window,
     shrink_tool_results_to_fit,
 )
+
+# How many rows restore reads before the token budget decides what is kept.
+# The old code asked the DB for 25 and kept 25, so a 1,385-message conversation
+# came back as 1.3% of itself.
+_RESTORE_SCAN_LIMIT = 5_000
+
+
+def _hist_window_cap(context_window: int) -> int:
+    """Safety cap on how many history messages one request may carry.
+
+    The token budget does the real limiting; this only stops a conversation of
+    thousands of tiny messages from building a huge message list. It used to be
+    24/40/60 and acted as the real limit, so a 400K window sent ~40 messages.
+    """
+    if context_window >= 900_000:
+        return 400
+    if context_window >= 400_000:
+        return 300
+    return 120
+
+
+def _history_budget(owner: Any) -> int:
+    """History tokens allowed for this bridge's current model window."""
+    try:
+        from src.ai.model_limits import get_model_limits
+
+        return history_budget_tokens(
+            get_model_limits(getattr(owner, '_current_model_id', None)).context_window
+        )
+    except Exception:
+        return 100_000  # silent-ok: a limits failure must not block a restore
 
 def load_all_cortex_context(project_root: str = None) -> str:
     return ""
@@ -4959,6 +5003,9 @@ Required behavior:
         """
         parts: List[str] = []
 
+        # One-time: move a legacy summary block out of the index file.
+        self._migrate_legacy_summary(memory_dir)
+
 # Layer 1: Instructions MEMORY.md index
         _prompt_spec = _importlib_util.find_spec("src.agent.src.project_memory.prompt") or _importlib_util.find_spec("agent.src.project_memory.prompt")
         if _prompt_spec:
@@ -5012,6 +5059,14 @@ Required behavior:
             try:
                 with open(memory_index_path, 'r', encoding='utf-8', errors='replace') as fh:
                     index_content = fh.read().strip()
+                # Claude Code's documented cap: first 200 lines or 25 KB.
+                index_content, _index_cut = cap_index(index_content)
+                if _index_cut:
+                    log.warning(
+                        "[Memory] MEMORY.md exceeded %d lines / %d bytes and was "
+                        "truncated for this request; move detail into topic files",
+                        INDEX_MAX_LINES, INDEX_MAX_BYTES,
+                    )
                 if index_content:
                     fallback_lines += ['', '## MEMORY.md', '', index_content]
             except FileNotFoundError:
@@ -5021,6 +5076,10 @@ Required behavior:
                 ]
             except Exception:
                 _swallow()
+            # The last session's summary: not a memory, but the continuity note.
+            _summary_text = read_session_summary(memory_dir)
+            if _summary_text:
+                fallback_lines += ['', f'## {SESSION_SUMMARY_NAME}', '', _summary_text]
             parts.append('\n'.join(fallback_lines))
 
 # Layer 2: Recent individual memory files
@@ -5041,17 +5100,18 @@ Required behavior:
             mem_files: List[Tuple[float, str]] = []
             for dirpath, _dirs, fnames in os.walk(memory_dir):
                 for fname in fnames:
-                    if fname.endswith('.md') and fname != 'MEMORY.md':
-                        fp = os.path.join(dirpath, fname)
-                        try:
-                            mtime = os.path.getmtime(fp)
-                            mem_files.append((mtime, fp))
-                        except OSError:
-                            _swallow()
-            # Sort newest-first; load up to 10
-            mem_files.sort(key=lambda x: x[0], reverse=True)
+                    if not is_memory_file(fname):
+                        continue
+                    fp = os.path.join(dirpath, fname)
+                    try:
+                        mem_files.append((os.path.getmtime(fp), fp))
+                    except OSError:
+                        _swallow()
+            # Newest real memories only. Checkpoints and chat logs used to take
+            # 7 of the 10 slots injected on every request; the rest stay
+            # reachable through the index and the Read tool.
             loaded_files: List[str] = []
-            for mtime, fp in mem_files[:10]:
+            for mtime, fp in select_memories(mem_files):
                 try:
                     with open(fp, 'r', encoding='utf-8') as fh:
                         content = fh.read().strip()
@@ -5925,11 +5985,7 @@ Required behavior:
                 # Recent chat memory scales with the window. A flat 24 (~12 turns)
                 # was a 200K-era default and left a 1M model mostly unused; the
                 # per-message cap below still bounds each entry.
-                _HIST_WINDOW = (
-                    60 if _limits.context_window >= 900_000
-                    else 40 if _limits.context_window >= 400_000
-                    else 24
-                )
+                _HIST_WINDOW_CAP = _hist_window_cap(_limits.context_window)
                 _MAX_HIST_CONTENT = _limits.max_hist_chars  # scaled to model context window
                 # Whether history images may be replayed, computed once per request: the model can
                 # change between turns, and replaying an image into a text-only model returned
@@ -5941,12 +5997,17 @@ Required behavior:
                     _hist_vision_ok = False
                 with self._history_lock:
                     _all_history = list(self._conversation_history)  # snapshot under lock
-                _hist_turns = _all_history[-_HIST_WINDOW:]
+                # Token budget, not a message count: 40 messages left a 400K
+                # window ~96% empty, so the meter read a few percent and a
+                # restart looked like the conversation had been wiped.
+                _hist_turns, _hist_omitted = select_restore_window(
+                    _all_history,
+                    history_budget_tokens(_limits.context_window),
+                    max_messages=_HIST_WINDOW_CAP,
+                )
 
-                # Inject summary if we truncated older messages
-                if len(_all_history) > _HIST_WINDOW:
-                    _omitted_count = len(_all_history) - _HIST_WINDOW
-                    _summary = f"[Earlier history: {_omitted_count} messages omitted. Key context from above is preserved below.]"
+                if _hist_omitted:
+                    _summary = f"[Earlier history: {_hist_omitted} messages omitted. Key context from above is preserved below.]"
                     messages.append(PCM(role="system", content=_summary))
                 
                 for hist_msg in _hist_turns:
@@ -14740,23 +14801,48 @@ Required behavior:
         # Load the selected conversation
         self._restore_conversation_messages(conversation_id)
 
+    def _history_budget(self) -> int:
+        """History tokens allowed for the current model's window."""
+        return _history_budget(self)
+
+    def _emit_context_budget(self) -> None:
+        """Tell the UI the current size, so the meter is not stuck at 0%.
+
+        Nothing else emits outside a turn, so after a restart the bar read 0%
+        even when the restored history was large.
+        """
+        try:
+            from src.ai.context_budget import estimate_messages_tokens
+            from src.ai.model_limits import get_model_limits
+
+            with self._history_lock:
+                _hist = list(self._conversation_history)
+            _window = get_model_limits(getattr(self, '_current_model_id', None)).context_window
+            self._safe_emit(
+                self.context_budget_update,
+                int(estimate_messages_tokens(_hist)),
+                int(_window),
+                '',
+            )
+        except Exception:
+            _swallow()
+
     def _restore_conversation_messages(self, conversation_id: str) -> None:
-        """Load messages from DB and append to _conversation_history."""
+        """Load messages from DB and append to _conversation_history.
+
+        The cap is a token budget, not a message count. A flat 25 restored 7,126
+        of a 550,080-token conversation, so every restart looked like the context
+        had been wiped.
+        """
         try:
             from src.core.chat_history import get_chat_history
             _history_mgr = get_chat_history()
-            # limit=25: get_messages returns the NEWEST 25 in chronological order (it used to
-            # return the OLDEST, making the agent restore stale early history and "forget"
-            # recent turns after a restart).
-            _msgs = _history_mgr.get_messages(conversation_id, limit=25)
-            _recent: List[Dict] = []
-            for _m in reversed(_msgs):
-                if _m.get('role') in ('user', 'assistant'):
-                    _recent.insert(0, _m)
-                    if len(_recent) >= 25:
-                        break
+            # get_messages returns the NEWEST `limit` in chronological order (it
+            # used to return the OLDEST, so restore rehydrated stale early turns).
+            _msgs = _history_mgr.get_messages(conversation_id, limit=_RESTORE_SCAN_LIMIT)
+            _recent: List[Dict] = [m for m in _msgs if m.get('role') in ('user', 'assistant')]
             if _recent:
-                _restored_count = 0
+                _converted: List[Any] = []
                 for _m in _recent:
                     _content = (_m.get('content') or '').strip()
                     # Metadata blob stores reasoning_content, tool_calls,
@@ -14784,11 +14870,16 @@ Required behavior:
                     _tcid = _m.get('tool_call_id') or _meta.get('tool_call_id')
                     if _tcid:
                         _cm.tool_call_id = _tcid
-                    self._conversation_history.append(_cm)
-                    _restored_count += 1
+                    _converted.append(_cm)
+                _budget = self._history_budget()
+                _kept, _omitted = select_restore_window(_converted, _budget)
+                self._conversation_history.extend(_kept)
                 log.info(
-                    f'[SESSION] Restored {_restored_count} messages from conversation {conversation_id}'
+                    f'[SESSION] Restored {len(_kept)} of {len(_converted)} messages '
+                    f'({_omitted} older omitted, budget {_budget:,} tokens) '
+                    f'from conversation {conversation_id}'
                 )
+                self._emit_context_budget()
         except Exception as _e:
             log.warning(f'[SESSION] Failed to restore conversation messages: {_e}')
 
@@ -15832,6 +15923,47 @@ Required behavior:
         except Exception as e:
             log.error(f"[AutoSave] _auto_save_to_memory_light failed: {e}", exc_info=True)
 
+    def _migrate_legacy_summary(self, memory_dir: str) -> None:
+        """Move a legacy '## Conversation Summary' block out of MEMORY.md.
+
+        Older builds wrote the compaction summary into the index, so MEMORY.md
+        carried a whole Goal / Progress / Next Steps section. It belongs in
+        session_summary.md; the index stays one line per memory. Runs once, and
+        keeps a backup of the old index before touching it.
+        """
+        if getattr(self, '_legacy_summary_migrated', False):
+            return
+        self._legacy_summary_migrated = True
+        try:
+            index_path = self._get_memory_md_path()
+            if not os.path.exists(index_path):
+                return
+            with open(index_path, encoding='utf-8', errors='replace') as fh:
+                text = fh.read()
+            index, summary = split_summary_block(text)
+            if not summary:
+                return
+            import time as _time_mig
+            backup = f"{index_path}.bak-{int(_time_mig.time())}"
+            try:
+                with open(backup, 'w', encoding='utf-8') as fh:
+                    fh.write(text)
+            except Exception as bak_err:
+                log.warning(f"[Memory] migration aborted, backup failed: {bak_err}")
+                return
+            summary_path = os.path.join(memory_dir, SESSION_SUMMARY_NAME)
+            if not os.path.exists(summary_path):
+                with open(summary_path, 'w', encoding='utf-8') as fh:
+                    fh.write(summary + '\n')
+            with open(index_path, 'w', encoding='utf-8') as fh:
+                fh.write(index + '\n')
+            log.info(
+                f"[Memory] Moved the legacy summary out of MEMORY.md into "
+                f"{SESSION_SUMMARY_NAME} (backup: {os.path.basename(backup)})"
+            )
+        except Exception as exc:
+            log.warning(f"[Memory] legacy summary migration skipped: {exc}")
+
     def _write_memory_summary(self, summary: str) -> None:
         """Write a CONCISE 'what was done' summary to MEMORY.md.
 
@@ -15869,30 +16001,26 @@ Required behavior:
             # edits). Persist summaries as their own checkpoint file loaded as recent memory.
             try:
                 from datetime import datetime as _dt_ck
-                import time as _time_ck
                 memory_dir = os.path.dirname(path)
                 os.makedirs(memory_dir, exist_ok=True)
                 _now_ck = _dt_ck.now().strftime('%Y-%m-%d %H:%M')
-                _fn_ck = f"checkpoint_{int(_time_ck.time())}.md"
                 _frontmatter_ck = (
                     "---\n"
-                    f"name: Session Checkpoint {_now_ck}\n"
-                    "description: Auto-saved session summary on close/compaction\n"
+                    f"name: Session Summary {_now_ck}\n"
+                    "description: Latest session summary, replaced on every save\n"
                     "type: project\n"
                     "---\n\n"
                 )
                 _body_ck = f"_Last updated: {_now_ck}_\n\n{summary.strip()}\n"
-                with open(os.path.join(memory_dir, _fn_ck), 'w',
+                # One file, replaced in place. This used to drop a new
+                # checkpoint_<ts>.md per save, and those then crowded real
+                # memories out of the slots injected on every request.
+                with open(os.path.join(memory_dir, SESSION_SUMMARY_NAME), 'w',
                           encoding='utf-8') as _cf_ck:
                     _cf_ck.write(_frontmatter_ck + _body_ck)
-                log.info(f"[Memory] Session summary saved as checkpoint {_fn_ck}; "
-                         f"MEMORY.md left untouched (AI-curated)")
-                try:
-                    self._cleanup_old_checkpoints(memory_dir, keep=5)
-                except Exception:
-                    _swallow()
+                log.info(f"[Memory] Session summary written to {SESSION_SUMMARY_NAME}")
             except Exception as _ck_err:
-                log.warning(f"[Memory] checkpoint save failed: {_ck_err}")
+                log.warning(f"[Memory] session summary save failed: {_ck_err}")
             return
         except Exception as e:
             log.warning(f"[BRIDGE] _write_memory_summary failed: {e}")
