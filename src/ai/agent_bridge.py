@@ -91,7 +91,11 @@ _USER_WAIT_PREFIXES = ("ask ", "ask the user", "ask user", "wait for", "waiting 
 # "Await ERP sync code..." and "...; otherwise request the missing inputs" kept
 # a run auto-continuing for minutes in the wrong project (log 2026-12-08 06:03).
 _USER_WAIT_PHRASES = ("user approval", "otherwise request", "request the missing",
-                      "switch to the correct project", "open the correct project")
+                      "switch to the correct project", "open the correct project",
+                      # "Present the plan to the user for approval" left a plan run
+                      # open and showed the Resume card (log 2026-12-19 10:50).
+                      "for approval", "for review", "for confirmation", "for sign-off",
+                      "user's approval", "user confirmation", "to the user for")
 
 # run_command payload caps. The command used to be sliced to 200 chars before it
 # reached the UI, so a multi-line PowerShell block was unreadable on its card.
@@ -5567,8 +5571,15 @@ Required behavior:
                 elif isinstance(c, list):
                     chars += sum(len(str(p)) for p in c)
             used = chars // 4
-        limits = getattr(self._tool_ctx, '_model_limits', None)
-        window = getattr(limits, 'context_window', 0) or 128_000
+        # Read the limits now, like the turn loop: the tool context keeps the ones
+        # from the last model switch, so a window changed in Settings went unseen
+        # and a 400K chat compacted at the 128K trigger (log 2026-12-19 10:44).
+        try:
+            from src.ai.model_limits import get_model_limits
+            window = get_model_limits(self._tool_ctx._model_id).context_window or 128_000
+        except Exception:
+            limits = getattr(self._tool_ctx, '_model_limits', None)
+            window = getattr(limits, 'context_window', 0) or 128_000
         # The same trigger the turn loop uses. The old 60%-capped-at-300K rule
         # meant a 1M model compacted at 30% of its window.
         return used, compaction_trigger_tokens(window)
@@ -12778,7 +12789,17 @@ Required behavior:
             
             normalized_todos.append(td)
 
-        if (self._todo_write_streak >= 2
+        # Closing finished todos is not a planning loop: refusing it left the last
+        # todo open and showed the Resume card (log 2026-12-19 10:49).
+        _old_keys = {_todo_key(str(t.get("content", ""))): str(t.get("status", "")).upper()
+                     for t in (self._current_todos or []) if isinstance(t, dict)}
+        _new_keys = [(_todo_key(str(t.get("content", ""))), t.get("status")) for t in normalized_todos]
+        _only_closes = bool(_new_keys) and all(k in _old_keys for k, _ in _new_keys) and any(
+            s in ("COMPLETE", "CANCELLED") and _old_keys[k] not in ("COMPLETE", "COMPLETED", "CANCELLED")
+            for k, s in _new_keys
+        )
+
+        if (self._todo_write_streak >= 2 and not _only_closes
                 and self._mutation_success_count + self._mcp_action_count == self._last_todo_mutation_count):
             return ToolResult(
                 tool_id=tool_id,
@@ -12790,7 +12811,7 @@ Required behavior:
                 ),
             )
 
-        if self._todo_write_streak >= 3:
+        if self._todo_write_streak >= 3 and not _only_closes:
             return ToolResult(
                 tool_id=tool_id,
                 result=None,
