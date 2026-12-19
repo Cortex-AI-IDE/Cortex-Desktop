@@ -8,6 +8,7 @@ edit -> OrbitSpinner, grep -> BarsSpinner; anything unknown -> GridSpinner.
 
 import math
 import random
+import time
 from PyQt6.QtCore import Qt, QTimer, QRectF, QPointF
 from PyQt6.QtGui import QPainter, QPen, QColor, QPolygonF
 from PyQt6.QtWidgets import QWidget
@@ -74,6 +75,68 @@ def _triangle(t: float) -> float:
     return 1.0 - abs(2.0 * (t % 1.0) - 1.0)
 
 
+# One clock for every spinner. A QTimer per spinner woke Python 60 times a
+# second for each running tool row, also inside collapsed groups and off-screen.
+class _AnimationClock:
+    _INTERVAL = 16  # ~60 fps
+
+    def __init__(self):
+        self._subs: set = set()
+        self._timer = None
+        self._last = 0.0
+
+    def _ensure_timer(self) -> QTimer:
+        # Rebuilt if Qt deleted it with the application object.
+        try:
+            if self._timer is not None:
+                self._timer.isActive()
+                return self._timer
+        except RuntimeError:
+            pass  # silent-ok: the old timer died with its QApplication
+        self._timer = QTimer()
+        self._timer.setInterval(self._INTERVAL)
+        self._timer.timeout.connect(self._tick)
+        return self._timer
+
+    def _stop_timer(self) -> None:
+        try:
+            if self._timer is not None:
+                self._timer.stop()
+        except RuntimeError:
+            self._timer = None
+
+    def add(self, widget) -> None:
+        self._subs.add(widget)
+        timer = self._ensure_timer()
+        if not timer.isActive():
+            self._last = time.monotonic()
+            timer.start()
+
+    def discard(self, widget) -> None:
+        self._subs.discard(widget)
+        if not self._subs:
+            self._stop_timer()
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        # Capped, so a stalled GUI thread does not make every spinner jump.
+        dt = min(now - self._last, 0.1)
+        self._last = now
+        for w in list(self._subs):
+            try:
+                if not w._alive:
+                    self._subs.discard(w)
+                elif w.isVisible() and not w.visibleRegion().isEmpty():
+                    w._advance(dt)
+            except RuntimeError:
+                self._subs.discard(w)  # silent-ok: the widget was deleted
+        if not self._subs:
+            self._stop_timer()
+
+
+_CLOCK = _AnimationClock()
+
+
 # Base class
 class _BaseSpinner(QWidget):
     _INTERVAL = 16  # ~60 fps
@@ -85,17 +148,16 @@ class _BaseSpinner(QWidget):
         self._color = QColor(color)
         self._t = 0.0
         self._alive = True
+        self._running = True
         self.setFixedSize(size, size)
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._tick)
-        # CRITICAL: Stop timer when widget is destroyed to prevent access violation.
-        # Without this, QTimer fires one last time on freed C++ memory → segfault.
+        # Leave the clock before the C++ widget is freed, or a tick paints freed memory.
         self.destroyed.connect(self._on_destroyed, type=Qt.ConnectionType.DirectConnection)
-        self._timer.start(self._INTERVAL)
+        _CLOCK.add(self)
 
     def _on_destroyed(self):
         """Called by Qt when the C++ widget is being destroyed."""
         self._alive = False
+        _CLOCK.discard(self)
 
     def set_color(self, c: str):
         if not self._alive:
@@ -103,31 +165,29 @@ class _BaseSpinner(QWidget):
         self._color = QColor(c)
         self.update()
 
+    def is_running(self) -> bool:
+        return self._alive and self._running
+
     def stop(self):
         if not self._alive:
             return
-        self._timer.stop()
+        self._running = False
+        _CLOCK.discard(self)
         try:
             self.update()
         except RuntimeError:
             pass  # silent-ok: the widget was deleted before the repaint
 
     def start(self):
-        if not self._alive:
+        if not self._alive or self._running:
             return
-        if not self._timer.isActive():
-            self._timer.start(self._INTERVAL)
+        self._running = True
+        _CLOCK.add(self)
 
-    def _tick(self):
-        if not self._alive:
-            self._timer.stop()
-            return
-        try:
-            self._t += self._INTERVAL / 1000.0
-            self.update()
-        except RuntimeError:
-            self._alive = False
-            self._timer.stop()
+    def _advance(self, dt: float):
+        """One clock step; only called while the spinner is on screen."""
+        self._t += dt
+        self.update()
 
     def _c(self, alpha: float = 1.0) -> QColor:
         if not self._alive:
@@ -1066,6 +1126,157 @@ class MermaidSpinner(QWidget):
 
 
 # FACTORY
+# 19. PlugSpinner, MCP tools: two ends meet, spark, and part
+class PlugSpinner(_BaseSpinner):
+    """Two dots close in, a link lights between them as they touch, then they part."""
+    def __init__(self, size=14, color="#39c5cf", parent=None):
+        super().__init__(size, color, parent)
+
+    def paintEvent(self, e):
+        p = self._painter(e)
+        if p is None:
+            return
+        s = self._size
+        cx = cy = s / 2
+        gap = 0.5 + 0.5 * math.cos(2 * math.pi * ((self._t * 0.9) % 1.0))
+        near = 1.0 - gap
+        half = s * 0.06 + s * 0.22 * gap
+        dot_r = max(1.6, s * 0.11)
+        # The link brightens as the ends touch.
+        pen = QPen(self._c(0.15 + 0.8 * near * near), 1.0 + 1.0 * near)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(cx - half, cy), QPointF(cx + half, cy))
+        if near > 0.85:
+            k = (near - 0.85) / 0.15
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(self._c(0.5 * (1.0 - k)), 1.0))
+            ring = s * (0.12 + 0.22 * k)
+            p.drawEllipse(QPointF(cx, cy), ring, ring)
+        p.setPen(Qt.PenStyle.NoPen)
+        for x in (cx - half, cx + half):
+            p.setBrush(self._c(0.6 + 0.35 * near))
+            p.drawEllipse(QPointF(x, cy), dot_r, dot_r)
+        p.end()
+
+
+# 20. BookSpinner, skills: an open book turning a page
+class BookSpinner(_BaseSpinner):
+    """Two pages from a spine; one page lifts and turns from right to left."""
+    def __init__(self, size=14, color="#e3b341", parent=None):
+        super().__init__(size, color, parent)
+
+    def paintEvent(self, e):
+        p = self._painter(e)
+        if p is None:
+            return
+        s = self._size
+        cx = s / 2
+        base = s * 0.70
+        w, drop = s * 0.36, s * 0.16
+        spine = QPointF(cx, base)
+        for i, a in enumerate((0.85, 0.35, 0.18)):
+            pen = QPen(self._c(a), 1.6 if i == 0 else 1.0)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            p.setPen(pen)
+            lift = s * 0.07 * i
+            p.drawLine(QPointF(cx, base - lift), QPointF(cx - w, base - drop - lift))
+            p.drawLine(QPointF(cx, base - lift), QPointF(cx + w, base - drop - lift))
+        # The turning page: right edge sweeps over the spine to the left.
+        turn = _sine_ease((self._t * 0.8) % 1.0)
+        ang = math.pi * turn
+        tip = QPointF(cx + w * math.cos(ang), base - drop - s * 0.34 * math.sin(ang))
+        pen = QPen(self._c(0.95), 1.8)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.drawLine(spine, tip)
+        p.end()
+
+
+# 21. QuestionSpinner, ask_user: a calm breathing "?" (waiting on you, not working)
+class QuestionSpinner(_BaseSpinner):
+    """A question mark that breathes slowly, with a faint ring easing outward."""
+    def __init__(self, size=14, color="#ff7b72", parent=None):
+        super().__init__(size, color, parent)
+
+    def paintEvent(self, e):
+        p = self._painter(e)
+        if p is None:
+            return
+        s = self._size
+        cx = s / 2
+        breath = _sine_ease(_triangle(self._t * 0.5))
+        ring = (self._t * 0.35) % 1.0
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(self._c(0.25 * (1.0 - ring)), 1.0))
+        rr = s * (0.30 + 0.16 * ring)
+        p.drawEllipse(QPointF(cx, s / 2), rr, rr)
+        # Hook: from the left, over the top, to the lower right; then the stem.
+        r = s * 0.15
+        hc = QPointF(cx, s * 0.38)
+        pen = QPen(self._c(0.45 + 0.5 * breath), max(1.4, s * 0.09))
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.drawArc(QRectF(hc.x() - r, hc.y() - r, 2 * r, 2 * r), 180 * 16, -240 * 16)
+        end = QPointF(hc.x() + r * math.cos(math.radians(60)), hc.y() + r * math.sin(math.radians(60)))
+        p.drawLine(end, QPointF(cx, s * 0.62))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(self._c(0.45 + 0.5 * breath))
+        p.drawEllipse(QPointF(cx, s * 0.78), max(1.0, s * 0.06), max(1.0, s * 0.06))
+        p.end()
+
+
+class SettleMark(QWidget):
+    """The finished tool's icon. Live finishes ease in (ok) or shake once (error);
+    restored cards and instant finishes show it at once."""
+    _DURATION = 0.18
+
+    def __init__(self, size: int = 20, parent=None):
+        super().__init__(parent)
+        self.setFixedSize(size, size)
+        self._pm = None
+        self._p = 1.0
+        self._shake = False
+        self._alive = True
+        self.destroyed.connect(self._on_destroyed, type=Qt.ConnectionType.DirectConnection)
+
+    def _on_destroyed(self):
+        self._alive = False
+        _CLOCK.discard(self)
+
+    def set_pixmap(self, pm, animate: bool = False, shake: bool = False):
+        self._pm = pm
+        self._shake = shake
+        self._p = 0.0 if animate else 1.0
+        if animate:
+            _CLOCK.add(self)
+        self.update()
+
+    def _advance(self, dt: float):
+        self._p = min(1.0, self._p + dt / self._DURATION)
+        if self._p >= 1.0:
+            _CLOCK.discard(self)
+        self.update()
+
+    def paintEvent(self, e):
+        if self._pm is None or not self._alive:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        k = self._p
+        # Ease-out-back: a slight overshoot reads as "settled", not "swapped".
+        c1 = 1.70158
+        scale = 1 + (c1 + 1) * (k - 1) ** 3 + c1 * (k - 1) ** 2
+        scale = 0.55 + 0.45 * scale
+        dx = math.sin(k * 3 * math.pi) * 2.0 * (1.0 - k) if self._shake else 0.0
+        p.setOpacity(min(1.0, 0.2 + k))
+        w = self._pm.width() / max(1.0, self._pm.devicePixelRatio()) * scale
+        h = self._pm.height() / max(1.0, self._pm.devicePixelRatio()) * scale
+        p.drawPixmap(QRectF((self.width() - w) / 2 + dx, (self.height() - h) / 2, w, h),
+                     self._pm, QRectF(self._pm.rect()))
+        p.end()
+
+
 _SPINNER_MAP = {
     "read":               (ArcSpinner,      "tool_read"),
     "list_dir":           (StackSpinner,    "tool_read"),
@@ -1100,12 +1311,20 @@ _SPINNER_MAP = {
     "compact":            (CompactionSpinner,"tool_read"),
     "compacting":         (CompactionSpinner,"tool_read"),
     "auto-continue":      (CompactionSpinner,"tool_read"),
+# tools that used to borrow the Thinking spinner
+    "mcp":                (PlugSpinner,     "tool_web"),
+    "skill":              (BookSpinner,     "tool_task"),
+    "ask_user":           (QuestionSpinner, "tool_team"),
+    "recall":             (MemorySpinner,   "tool_write"),
+    "security_scan":      (RadarSpinner,    "tool_search"),
+    "loop":               (TodoRingSpinner, "tool_task"),
 }
 
 
 def spinner_for(tool_type: str, size: int = 14, color: str = None) -> QWidget:
     """Create the right spinner for a given tool type. Auto-picks style and color."""
-    key = tool_type.lower().strip()
+    from src.ui.icons import resolve_tool_kind
+    key = resolve_tool_kind(tool_type)
     cls, token = _SPINNER_MAP.get(key, (GridSpinner, "tool_generic"))
     c = color or T.get(token, T.get("tool_generic", "#8b949e"))
     return cls(size, c)

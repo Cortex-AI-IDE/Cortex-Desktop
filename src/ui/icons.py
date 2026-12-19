@@ -35,6 +35,8 @@ UNICODE_ICONS = {
     "help":           "?",       # ASCII, renders everywhere
     "check":          "\u2713",  # ✓
     "x":              "\u2717",  # ✗
+    "plug":           "\u2301",  # ⌁
+    "book":           "\u25A4",  # ▤
 }
 
 # Tool → (icon_name, color_token)
@@ -63,7 +65,33 @@ TOOL_ICON_MAP = {
     "thought":        ("brain",          "tool_thought"),
     "thinking":       ("brain",          "tool_thought"),
     "generic":        ("circle-dot",     "tool_generic"),
+    "mcp":            ("plug",           "tool_web"),
+    "skill":          ("book",           "tool_task"),
+    "recall":         ("brain",          "tool_write"),
+    "security_scan":  ("scan-search",    "tool_search"),
+    "loop":           ("list-checks",    "tool_task"),
 }
+
+# Tool names the chat receives that are not keys above. They fell to the
+# generic icon and the Thinking spinner, so an MCP browser call looked like
+# the AI thinking.
+_KIND_ALIASES = {
+    "ls": "list_dir", "list_directory": "list_dir",
+    "load_skill": "skill",
+    "mcptoolsearch": "mcp", "mcp_tool_search": "mcp", "mcp_call": "mcp",
+    "askuserquestion": "ask_user", "ask_user_question": "ask_user",
+    "recallpastsessions": "recall", "recall_past_sessions": "recall",
+    "securityscan": "security_scan",
+    "run_loop": "loop",
+}
+
+
+def resolve_tool_kind(tool_type: str) -> str:
+    """Icon and spinner key for a tool name or normalized kind."""
+    key = str(tool_type or "").lower().strip().replace(" ", "_").replace("-", "_")
+    if key.startswith(("mcp__", "mcp:")):
+        return "mcp"
+    return _KIND_ALIASES.get(key, key)
 
 
 
@@ -106,4 +134,4 @@ def tinted_pixmap(name: str, color: str, size: int = 16) -> QPixmap:
 
 def get_tool_icon(tool_type: str) -> tuple:
     """Get (icon_name, color) for a tool type."""
-    return TOOL_ICON_MAP.get(tool_type, ("circle-dot", "tool_generic"))
+    return TOOL_ICON_MAP.get(resolve_tool_kind(tool_type), ("circle-dot", "tool_generic"))

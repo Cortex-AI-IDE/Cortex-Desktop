@@ -3,7 +3,7 @@
 
 <head>
   <meta charset="UTF-8">
-  <title>Cortex IDE, 15 Tool Spinners Demo</title>
+  <title>Cortex IDE, Tool Spinners Demo</title>
   <style>
     * {
       margin: 0;
@@ -80,9 +80,12 @@
 </head>
 
 <body>
-  <h1>Cortex IDE, 15 Unique Tool Spinners</h1>
+  <h1>Cortex IDE, 17 Unique Tool Spinners</h1>
   <p class="sub">Each tool has a distinct animation. Colors match spinner.py exactly.</p>
   <div class="grid" id="grid"></div>
+  <h1 style="margin-top:32px">Finish</h1>
+  <p class="sub">When a tool you watched finishes, its icon eases in (ok) or shakes once (error). Restored cards show the icon at once.</p>
+  <div class="grid" id="finish"></div>
 
   <script>
     // ═══ Shared easing helpers (from spinner.py) ═══
@@ -107,7 +110,9 @@
   { name:"CheckSpinner",    tool:"task",        color:"#e3b341", draw:drawCheck },
   { name:"TodoRingSpinner", tool:"todo",        color:"#a89df0", draw:drawTodoRing },
   { name:"NodesSpinner",    tool:"team",        color:"#ff7b72", draw:drawNodes },
-  { name:"NeuralSpinner",   tool:"sem_search",  color:"#bc8cff", draw:drawNeural },
+  { name:"PlugSpinner",     tool:"mcp__*",      color:"#39c5cf", draw:drawPlug },
+  { name:"BookSpinner",     tool:"skill",       color:"#e3b341", draw:drawBook },
+  { name:"QuestionSpinner", tool:"ask_user",    color:"#ff7b72", draw:drawQuestion },
 ];
 
 const grid = document.getElementById("grid");
@@ -128,12 +133,54 @@ TOOLS.forEach(t => {
   t.t = Math.random() * 10;
 });
 
+// Finish demo: spin for 1.6s, then settle (ok) or shake (error), then repeat.
+const FINISH = [
+  { name:"Done", tool:"grep, ok", color:"#bc8cff", ok:true },
+  { name:"Failed", tool:"bash, error", color:"#f0883e", ok:false },
+];
+const finishGrid = document.getElementById("finish");
+FINISH.forEach(f => {
+  const card = document.createElement("div");
+  card.className = "card";
+  const canvas = document.createElement("canvas");
+  canvas.width = SIZE; canvas.height = SIZE;
+  canvas.style.width = SIZE+"px"; canvas.style.height = SIZE+"px";
+  const info = document.createElement("div");
+  info.className = "info";
+  info.innerHTML = `<span class="name"><span class="dot" style="background:${f.ok ? "#3fb950" : "#f85149"}"></span>${f.name}</span><span class="tool">${f.tool}</span>`;
+  card.appendChild(canvas); card.appendChild(info);
+  finishGrid.appendChild(card);
+  f.ctx = canvas.getContext("2d"); f.t = 0; f.clock = 0;
+});
+
+function drawFinish(f) {
+  const ctx = f.ctx, s = SIZE, spin = 1.6, hold = 1.4;
+  f.clock = (f.clock + 1/60) % (spin + hold);
+  if (f.clock < spin) { f.t += 0.033; (f.ok ? drawBars : drawDots)(f); return; }
+  // Same curve as SettleMark: ease-out-back over 0.18s, error shakes once.
+  const k = Math.min(1, (f.clock - spin) / 0.18);
+  const c1 = 1.70158;
+  const back = 1 + (c1 + 1) * Math.pow(k - 1, 3) + c1 * Math.pow(k - 1, 2);
+  const scale = 0.55 + 0.45 * back;
+  const dx = f.ok ? 0 : Math.sin(k * 3 * Math.PI) * 2.0 * (1 - k) * (s / 20);
+  ctx.save();
+  ctx.globalAlpha = Math.min(1, 0.2 + k);
+  ctx.translate(s/2 + dx, s/2); ctx.scale(scale, scale);
+  ctx.strokeStyle = f.ok ? "#3fb950" : "#f85149"; ctx.lineWidth = 3; ctx.lineCap = "round"; ctx.lineJoin = "round";
+  ctx.beginPath();
+  if (f.ok) { ctx.moveTo(-9, 0); ctx.lineTo(-3, 6); ctx.lineTo(9, -7); }
+  else { ctx.moveTo(-7, -7); ctx.lineTo(7, 7); ctx.moveTo(7, -7); ctx.lineTo(-7, 7); }
+  ctx.stroke();
+  ctx.restore();
+}
+
 function animate() {
   TOOLS.forEach(t => {
     t.t += 0.033;
     t.ctx.clearRect(0,0,SIZE,SIZE);
     t.draw(t);
   });
+  FINISH.forEach(f => { f.ctx.clearRect(0,0,SIZE,SIZE); drawFinish(f); });
   requestAnimationFrame(animate);
 }
 
@@ -440,64 +487,57 @@ function drawNodes(t) {
   }
 }
 
-// ── 15. NeuralSpinner, semantic search: vector space with converging dots + similarity links ──
-function drawNeural(t) {
-  const ctx = t.ctx, s = SIZE;
-  const cx = s/2, cy = s/2;
-  const N = 6, radii = [0.22,0.28,0.34,0.40,0.46,0.52];
-  const speeds = [1.6,1.75,1.9,2.05,2.2,2.35];
-  const phases = [0,60,120,180,240,300].map(d => d*Math.PI/180);
-
-  // Centre "query" dot, breathing pulse
-  const pulse = 0.5 + 0.5*Math.sin(t.t*2.8*Math.PI);
-  const centreR = s*(0.07+0.04*pulse);
-  const centreA = 0.55+0.40*pulse;
-  ctx.fillStyle = ra(t.color, centreA);
-  ctx.beginPath(); ctx.arc(cx,cy,centreR,0,Math.PI*2); ctx.fill();
-  // Glow
-  ctx.fillStyle = ra(t.color, 0.08+0.06*pulse);
-  ctx.beginPath(); ctx.arc(cx,cy,centreR*(1.8+0.5*pulse),0,Math.PI*2); ctx.fill();
-
-  // Compute dot positions
-  const dots = [];
-  for (let i = 0; i < N; i++) {
-    const angle = phases[i] + t.t*speeds[i];
-    const r = s*radii[i];
-    dots.push({x: cx+r*Math.cos(angle), y: cy+r*Math.sin(angle), i});
+// ── 15. PlugSpinner, MCP tools: two ends meet, spark, and part ──
+function drawPlug(t) {
+  const ctx = t.ctx, s = SIZE, cx = s/2, cy = s/2;
+  const gap = 0.5 + 0.5*Math.cos(2*Math.PI*((t.t*0.9) % 1));
+  const near = 1 - gap;
+  const half = s*0.06 + s*0.22*gap;
+  const dotR = Math.max(1.6, s*0.11);
+  ctx.strokeStyle = ra(t.color, 0.15 + 0.8*near*near); ctx.lineWidth = 1 + near; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.moveTo(cx-half, cy); ctx.lineTo(cx+half, cy); ctx.stroke();
+  if (near > 0.85) {
+    const k = (near - 0.85) / 0.15;
+    ctx.strokeStyle = ra(t.color, 0.5*(1-k)); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.arc(cx, cy, s*(0.12 + 0.22*k), 0, Math.PI*2); ctx.stroke();
   }
+  ctx.fillStyle = ra(t.color, 0.6 + 0.35*near);
+  [cx-half, cx+half].forEach(x => { ctx.beginPath(); ctx.arc(x, cy, dotR, 0, Math.PI*2); ctx.fill(); });
+}
 
-  // Active set (cycling)
-  const cycle = (t.t*0.6) % 1.0;
-  const offset = Math.floor(cycle*N) % N;
-  const active = new Set([(offset)%N, (offset+1)%N, (offset+2)%N]);
-
-  // Faint orbit rings
-  ctx.strokeStyle = ra(t.color, 0.06); ctx.lineWidth = 0.5;
-  for (let i = 0; i < N; i++) {
-    ctx.beginPath(); ctx.arc(cx,cy,s*radii[i],0,Math.PI*2); ctx.stroke();
-  }
-
-  // Connection lines to active dots
-  dots.forEach(d => {
-    if (active.has(d.i)) {
-      const la = 0.15+0.25*(0.5+0.5*Math.sin(t.t*4+d.i));
-      ctx.strokeStyle = ra(t.color, la); ctx.lineWidth = Math.max(0.6,s*0.04);
-      ctx.lineCap = "round";
-      ctx.beginPath(); ctx.moveTo(cx,cy); ctx.lineTo(d.x,d.y); ctx.stroke();
-    }
+// ── 16. BookSpinner, skills: an open book turning a page ──
+function drawBook(t) {
+  const ctx = t.ctx, s = SIZE, cx = s/2, base = s*0.70, w = s*0.36, drop = s*0.16;
+  ctx.lineCap = "round";
+  [0.85, 0.35, 0.18].forEach((a, i) => {
+    const lift = s*0.07*i;
+    ctx.strokeStyle = ra(t.color, a); ctx.lineWidth = i === 0 ? 1.6 : 1.0;
+    ctx.beginPath();
+    ctx.moveTo(cx, base-lift); ctx.lineTo(cx-w, base-drop-lift);
+    ctx.moveTo(cx, base-lift); ctx.lineTo(cx+w, base-drop-lift);
+    ctx.stroke();
   });
+  const ang = Math.PI * se((t.t*0.8) % 1);
+  ctx.strokeStyle = ra(t.color, 0.95); ctx.lineWidth = 1.8;
+  ctx.beginPath(); ctx.moveTo(cx, base);
+  ctx.lineTo(cx + w*Math.cos(ang), base - drop - s*0.34*Math.sin(ang)); ctx.stroke();
+}
 
-  // Draw dots
-  dots.forEach(d => {
-    let dr, da;
-    if (active.has(d.i)) {
-      dr = Math.max(1.4,s*0.10); da = 0.80+0.15*Math.sin(t.t*3+d.i);
-    } else {
-      dr = Math.max(1.0,s*0.065); da = 0.20+0.10*Math.sin(t.t*1.5+d.i);
-    }
-    ctx.fillStyle = ra(t.color, da);
-    ctx.beginPath(); ctx.arc(d.x,d.y,dr,0,Math.PI*2); ctx.fill();
-  });
+// ── 17. QuestionSpinner, ask_user: a calm breathing "?" (waiting on you) ──
+function drawQuestion(t) {
+  const ctx = t.ctx, s = SIZE, cx = s/2;
+  const breath = se(tri(t.t*0.5));
+  const ring = (t.t*0.35) % 1;
+  ctx.strokeStyle = ra(t.color, 0.25*(1-ring)); ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(cx, s/2, s*(0.30 + 0.16*ring), 0, Math.PI*2); ctx.stroke();
+  const r = s*0.15, hy = s*0.38;
+  ctx.strokeStyle = ra(t.color, 0.45 + 0.5*breath); ctx.lineWidth = Math.max(1.4, s*0.09); ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.arc(cx, hy, r, Math.PI, 2*Math.PI + Math.PI/3, false);
+  ctx.lineTo(cx, s*0.62);
+  ctx.stroke();
+  ctx.fillStyle = ra(t.color, 0.45 + 0.5*breath);
+  ctx.beginPath(); ctx.arc(cx, s*0.78, Math.max(1, s*0.06), 0, Math.PI*2); ctx.fill();
 }
 
 animate();

@@ -20,7 +20,7 @@ from PyQt6.QtWidgets import (
 
 # Tool cards live only in the chat panel, so they read the chat palette.
 from src.ui.tokens import CHAT_TOKENS as T, chat_theme, build_markdown_css, build_code_block_css
-from src.ui.spinner import spinner_for
+from src.ui.spinner import SettleMark, spinner_for
 from src.ui.icons import tinted_pixmap, get_tool_icon
 
 
@@ -152,19 +152,21 @@ class ToolGutter(QWidget):
         # Auto-pick spinner style per tool type, larger for visibility
         # The spinner shape still says which tool; the colour says "running".
         self.spinner = spinner_for(tool_type, size=20, color=T["status_running"])
-        self._icon_lbl = QLabel()
-        self._icon_lbl.setPixmap(tinted_pixmap(self._icon_name, self._color, 20))
-        self._icon_lbl.setFixedSize(20, 20)
-        self._stack.addWidget(self.spinner)    # index 0 = running
-        self._stack.addWidget(self._icon_lbl)  # index 1 = done
+        self._mark = SettleMark(20)
+        self._stack.addWidget(self.spinner)  # index 0 = running
+        self._stack.addWidget(self._mark)    # index 1 = done
         self._stack.setCurrentIndex(0)
 
     def mark_done(self, ok: bool = True):
+        # Ease in only a finish the user watched: a restored card, or a tool
+        # that ended before its first frame, shows the icon at once.
+        watched = self.spinner.is_running() and self.spinner._t > 0.05
         self.spinner.stop()
         if ok:
-            self._icon_lbl.setPixmap(tinted_pixmap(self._icon_name, self._color, 16))
+            pm = tinted_pixmap(self._icon_name, self._color, 16)
         else:
-            self._icon_lbl.setPixmap(tinted_pixmap("x", T["status_error"], 16))
+            pm = tinted_pixmap("x", T["status_error"], 16)
+        self._mark.set_pixmap(pm, animate=watched, shake=watched and not ok)
         self._stack.setCurrentIndex(1)
 
 
